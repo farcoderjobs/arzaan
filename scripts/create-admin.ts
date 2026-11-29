@@ -34,7 +34,7 @@ async function main() {
     // The POS is branch-scoped; give a brand-new install somewhere to sell from.
     let branch = await Branch.findOne({ type: "shop", status: "active" }).sort({ createdAt: 1 }).lean();
     if (!branch) {
-      branch = await Branch.create({
+      const created = await Branch.create({
         name: "Main Store",
         code: "MAIN",
         address: "",
@@ -43,8 +43,9 @@ async function main() {
         taxRate: 0,
         status: "active",
         type: "shop",
-      }).then((created) => created.toObject());
-      console.log(`[admin] created branch "${branch.name}" (${branch.code})`);
+      });
+      branch = created.toObject();
+      console.log(`[admin] created branch "${created.name}" (${created.code})`);
     }
 
     const existing = await User.findOne({ email: EMAIL }).lean();
