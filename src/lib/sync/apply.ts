@@ -4,6 +4,12 @@ import type { ISyncNodeDocument } from "@/models";
 import { getUserPermissions } from "@/lib/authorization";
 import { getModelForCollection } from "./registry";
 import { policyFor, stripForSync } from "./policy";
+import {
+  naturalKeyTargetId,
+  resolveReferenceIds,
+  type CollectionAccess,
+  type ReferenceHints,
+} from "./references";
 import { wasRowApplied } from "./outbox";
 import { withoutSyncTracking } from "./tracking";
 
@@ -21,6 +27,10 @@ import { withoutSyncTracking } from "./tracking";
  *    keeps the original document and a human decides;
  *  - no stale clobbering: for reference data the center wins when its copy is
  *    newer than the node's change;
+ *  - access control survives the hop: the shop's role/permission ids are
+ *    translated to the center's by NAME (the two databases seed their own
+ *    catalogues), so a shop-created user keeps the permissions they had at the
+ *    shop instead of resolving to none and getting 403 everywhere online;
  *  - atomicity: each row is a single-document upsert, which MongoDB applies
  *    atomically, so a partial batch cannot half-write one document.
  *
@@ -37,6 +47,8 @@ export type PushedRow = {
   branchId?: string | null;
   docVersion?: string | null;
   doc?: Record<string, unknown> | null;
+  /** Names behind the row's cross-database ids (role/permission/branch). */
+  references?: ReferenceHints | null;
 };
 
 export type RowOutcomeStatus = "applied" | "duplicate" | "conflict" | "error";
@@ -50,6 +62,27 @@ export type RowOutcome = {
 
 function conflict(rowKey: string, code: string, message: string): RowOutcome {
   return { rowKey, status: "conflict", code, message };
+}
+
+/** Center-side collections used to translate a shop's ids into the center's. */
+function centerAccess(): CollectionAccess {
+  return {
+    async findOne(collection, filter, projection) {
+      const model = getModelForCollection(collection);
+      if (!model) return null;
+      const query = model.findOne(filter);
+      if (projection) query.select(Object.keys(projection).join(" "));
+      const doc = await query.lean();
+      return doc ? (doc as unknown as Record<string, unknown>) : null;
+    },
+    async insertOne(collection, doc) {
+      const model = getModelForCollection(collection);
+      if (!model) throw new Error(`Collection "${collection}" is not replicated`);
+      // Raw insert: reference rows are created with the ids they will be
+      // referenced by, not through schema casting.
+      await model.collection.insertOne(doc);
+    },
+  };
 }
 
 type ActorCheck =
@@ -149,7 +182,6 @@ async function applyRows(
       }
 
       const _id = new mongoose.Types.ObjectId(row.docId);
-      const existing = await model.findById(_id).select("updatedAt").lean();
 
       if (row.operation === "delete") {
         if (policy.centerAuthoritative) {
@@ -162,7 +194,7 @@ async function applyRows(
           );
           continue;
         }
-        if (existing) await model.deleteOne({ _id });
+        await model.deleteOne({ _id });
         await recordApplied(nodeId, row, "delete");
         outcomes.push({ rowKey: row.rowKey, status: "applied" });
         continue;
@@ -174,6 +206,15 @@ async function applyRows(
         continue;
       }
       delete incoming._id;
+
+      // The shop's ids mean nothing at the center: translate role → permissions
+      // and user → role/branch by name before writing, otherwise the row lands
+      // with references that resolve to nothing (a user who is fully authorized
+      // on the shop would hold no permissions online).
+      const access = centerAccess();
+      await resolveReferenceIds(row.collection, incoming, row.references, access);
+      const targetId = await naturalKeyTargetId(row.collection, incoming, access, row.docId);
+      const existing = await model.findById(targetId).select("updatedAt").lean();
 
       if (existing && policy.appendOnly) {
         // History is immutable: the center already has this record.
@@ -202,7 +243,7 @@ async function applyRows(
       }
 
       await model.updateOne(
-        { _id },
+        { _id: new mongoose.Types.ObjectId(targetId) },
         { $set: incoming },
         { upsert: true, timestamps: false, strict: false }
       );

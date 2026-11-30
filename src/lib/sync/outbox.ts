@@ -86,8 +86,17 @@ export async function markDirty(marker: DirtyMarker): Promise<void> {
   }
 }
 
-/** Marks every document of every tracked collection dirty (full re-push). */
-export async function markAllDirty(): Promise<number> {
+/**
+ * Marks every document of every tracked collection dirty (full re-push).
+ *
+ * The acting user must be supplied: the center re-authorizes every row, and a
+ * marker without an actor is refused as PERMISSION_DENIED — a re-push would
+ * then land in the conflict list instead of repairing anything.
+ */
+export async function markAllDirty(actor?: {
+  userId?: string | null;
+  branchId?: string | null;
+}): Promise<number> {
   let marked = 0;
   for (const collection of trackedCollectionNames()) {
     const model = getModelForCollection(collection);
@@ -98,6 +107,8 @@ export async function markAllDirty(): Promise<number> {
         collection,
         docId: String(row._id),
         operation: "upsert",
+        actorUserId: actor?.userId ?? null,
+        branchId: actor?.branchId ?? null,
         docVersion: (row as { updatedAt?: Date }).updatedAt ?? new Date(),
       });
       marked += 1;

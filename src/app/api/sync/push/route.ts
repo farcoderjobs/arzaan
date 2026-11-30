@@ -30,6 +30,10 @@ const rowSchema = z.object({
   branchId: z.string().max(64).nullish(),
   docVersion: z.string().max(40).nullish(),
   doc: z.record(z.unknown()).nullish(),
+  // Names behind the row's cross-database ids (role/permission/branch). The
+  // center seeds its own permission catalogue, so the shop's ids do not resolve
+  // there; the names are what lets access control work online.
+  references: z.record(z.unknown()).nullish(),
 });
 
 const pushSchema = z.object({

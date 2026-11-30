@@ -4,6 +4,11 @@ import { SYNC_PULL_COLLECTIONS } from "./collections";
 import { applyDeltas, type PullSummary } from "./pull";
 import { getState, setState } from "./outbox";
 import type { PushOperation } from "./payload";
+import {
+  naturalKeyTargetId,
+  resolveReferenceIds,
+  type CollectionAccess,
+} from "./references";
 
 /**
  * Direct transport: shop MongoDB → online MongoDB, without a deployed "center"
@@ -43,6 +48,23 @@ export type DirectRowResult = {
 
 export function isDirectTransportConfigured(): boolean {
   return true;
+}
+
+/** The online database, seen through the same minimal interface the center uses. */
+function onlineAccess(db: OnlineDb): CollectionAccess {
+  return {
+    async findOne(collection, filter, projection) {
+      return (await db
+        .collection(collection)
+        .findOne(filter, projection ? { projection } : undefined)) as Record<
+        string,
+        unknown
+      > | null;
+    },
+    async insertOne(collection, doc) {
+      await db.collection(collection).insertOne(doc);
+    },
+  };
 }
 
 /** The process-wide connection to the online database (never the default one). */
@@ -105,9 +127,18 @@ export async function pushDirect(
           results.push({ rowKey: op.rowKey, status: "error", message: "Missing document body" });
           continue;
         }
-        const document: Record<string, unknown> = { ...op.doc, _id };
+        const document: Record<string, unknown> = { ...op.doc };
         delete document.__v;
-        await db.collection(op.collection).replaceOne({ _id }, document, { upsert: true });
+        delete document._id;
+        // Same translation the HTTP center applies: the online database seeds
+        // its own permission catalogue, so the shop's role/permission ids do not
+        // resolve there and the user would hold no permissions (403).
+        const access = onlineAccess(db);
+        await resolveReferenceIds(op.collection, document, op.references, access);
+        const targetId = await naturalKeyTargetId(op.collection, document, access, op.docId);
+        await db
+          .collection(op.collection)
+          .replaceOne({ _id: new mongoose.Types.ObjectId(targetId) }, { ...document, _id: new mongoose.Types.ObjectId(targetId) }, { upsert: true });
       }
 
       const now = new Date();

@@ -31,7 +31,10 @@ export async function POST(req: NextRequest) {
     }
 
     await resetStuckRows();
-    const marked = await markAllDirty();
+    // Attribute the re-push to the admin who asked for it: the center refuses
+    // rows with no acting user, so an anonymous re-push could never repair
+    // anything (every row would come back PERMISSION_DENIED).
+    const marked = await markAllDirty({ userId: user.id, branchId: user.branchId });
     const summary = await syncNow({ force: true, kind: "resync" });
 
     await recordAuditLog({

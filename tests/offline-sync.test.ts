@@ -15,6 +15,11 @@ import type { SyncStatus } from "../src/lib/sync/status-types";
 import { LOCAL_MIGRATIONS, LOCAL_SCHEMA_VERSION } from "../src/lib/sync/local-migrations";
 import { newClientTransactionId } from "../src/lib/sync/client-ids";
 import { newRowKey as uniqueRowKey } from "../src/lib/sync/backoff";
+import {
+  naturalKeyTargetId,
+  resolveReferenceIds,
+  type CollectionAccess,
+} from "../src/lib/sync/references";
 
 /**
  * Unit coverage for the offline-first pipeline's pure logic.
@@ -180,6 +185,137 @@ describe("push payload building", () => {
     expect(result.operations).toHaveLength(0);
     expect(result.unsupported).toHaveLength(1);
     expect(result.unsupported[0].collection).toBe("syncoutboxes");
+  });
+});
+
+describe("cross-database reference resolution", () => {
+  function fakeAccess(seed: Record<string, Array<Record<string, unknown>>> = {}) {
+    const data: Record<string, Array<Record<string, unknown>>> = {};
+    for (const [collection, rows] of Object.entries(seed)) {
+      data[collection] = rows.map((row) => ({ ...row }));
+    }
+    const access: CollectionAccess = {
+      async findOne(collection, filter, projection) {
+        const row = (data[collection] ?? []).find((candidate) =>
+          Object.entries(filter).every(([field, value]) => String(candidate[field]) === String(value))
+        );
+        if (!row) return null;
+        if (!projection) return { ...row };
+        return Object.fromEntries(Object.keys(projection).map((field) => [field, row[field]]));
+      },
+      async insertOne(collection, doc) {
+        (data[collection] ??= []).push({ ...doc });
+      },
+    };
+    return { access, data };
+  }
+
+  it("maps a shop role's permission ids onto the receiver's ids by name", async () => {
+    const { access, data } = fakeAccess({
+      permissions: [{ _id: "center-sales-view", name: "sales.view" }],
+    });
+
+    const doc: Record<string, unknown> = {
+      name: "Sales Person",
+      permissions: ["shop-perm-1", "shop-perm-2"],
+    };
+    await resolveReferenceIds(
+      "roles",
+      doc,
+      { permissionNames: ["sales.view", "dashboard.view"] },
+      access
+    );
+
+    const ids = (doc.permissions as unknown[]).map(String);
+    expect(ids[0]).toBe("center-sales-view");
+    // A permission the receiver does not have yet is created, so the role
+    // resolves to every permission it had on the shop.
+    expect(data.permissions).toHaveLength(2);
+    expect(ids[1]).toBe(String(data.permissions[1]._id));
+    expect(data.permissions[1].name).toBe("dashboard.view");
+  });
+
+  it("points a user at the receiver's role and branch instead of the shop's ids", async () => {
+    const { access } = fakeAccess({
+      roles: [{ _id: "center-manager", name: "Manager" }],
+      branches: [{ _id: "center-branch", code: "MAIN" }],
+    });
+
+    const doc: Record<string, unknown> = {
+      email: "cashier@example.com",
+      roleId: "shop-role-id",
+      branchId: "shop-branch-id",
+    };
+    await resolveReferenceIds(
+      "users",
+      doc,
+      { roleName: "Manager", branchCode: "MAIN" },
+      access
+    );
+
+    expect(doc.roleId).toBe("center-manager");
+    expect(doc.branchId).toBe("center-branch");
+  });
+
+  it("recreates a role that never reached the receiver, with its permissions", async () => {
+    const { access, data } = fakeAccess({
+      permissions: [{ _id: "center-dashboard", name: "dashboard.view" }],
+    });
+
+    const doc: Record<string, unknown> = { email: "new@example.com", roleId: "shop-role-id" };
+    await resolveReferenceIds(
+      "users",
+      doc,
+      { roleName: "Shop Lead", rolePermissionNames: ["dashboard.view"] },
+      access
+    );
+
+    const role = data.roles?.[0];
+    expect(role?.name).toBe("Shop Lead");
+    expect((role?.permissions as unknown[]).map(String)).toEqual(["center-dashboard"]);
+    expect(String(doc.roleId)).toBe(String(role?._id));
+  });
+
+  it("writes reference rows to the existing record with the same natural key", async () => {
+    const { access } = fakeAccess({
+      roles: [{ _id: "center-manager", name: "Manager" }],
+      permissions: [{ _id: "center-sales-view", name: "sales.view" }],
+    });
+
+    expect(
+      await naturalKeyTargetId("roles", { name: "Manager" }, access, "shop-role-id")
+    ).toBe("center-manager");
+    expect(
+      await naturalKeyTargetId("permissions", { name: "sales.view" }, access, "shop-perm-id")
+    ).toBe("center-sales-view");
+    // Collections without a natural key keep the shop's id.
+    expect(
+      await naturalKeyTargetId("products", { sku: "SKU-1" }, access, "shop-product-id")
+    ).toBe("shop-product-id");
+  });
+
+  it("sends the names with a pushed role/user row and nothing extra for plain data", async () => {
+    const row = outboxRow({
+      collectionName: "users",
+      entityType: "User",
+      docId: "64b7f9c2e1a2b3c4d5e6f7b9",
+    });
+    const withHints = await buildPushOperations(
+      [row],
+      async () => ({ _id: row.docId, email: "a@example.com", roleId: "64b7f9c2e1a2b3c4d5e6f7bb" }),
+      async () => ({ roleName: "Manager", rolePermissionNames: ["sales.view"] })
+    );
+    expect(withHints.operations[0].references).toEqual({
+      roleName: "Manager",
+      rolePermissionNames: ["sales.view"],
+    });
+
+    const sale = await buildPushOperations(
+      [outboxRow({ collectionName: "sales", entityType: "Sale" })],
+      async () => ({ _id: "64b7f9c2e1a2b3c4d5e6f7a8", total: 10 }),
+      async () => null
+    );
+    expect(sale.operations[0].references).toBeNull();
   });
 });
 

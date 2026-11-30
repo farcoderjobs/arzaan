@@ -77,6 +77,7 @@ function rowBody(op: PushOperation) {
     branchId: op.branchId,
     docVersion: op.docVersion,
     doc: op.doc,
+    references: op.references,
   };
 }
 

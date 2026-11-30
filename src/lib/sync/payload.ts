@@ -1,6 +1,7 @@
 import type { ISyncOutboxDocument } from "@/models";
 import { getModelForCollection } from "./registry";
 import { policyFor, stripForSync } from "./policy";
+import { collectReferenceHints, type ReferenceHints } from "./references";
 
 /**
  * Turns outbox markers into pushable operations.
@@ -32,6 +33,12 @@ export type PushOperation = {
   /** Failed pushes so far for this document — drives the retry backoff. */
   attempts: number;
   doc: Record<string, unknown> | null;
+  /**
+   * Names behind the document's cross-database ids (role → permissions, user →
+   * role/branch). The center cannot resolve the shop's own ids: it seeds its
+   * own permission catalogue, so the same role has different `_id`s there.
+   */
+  references: ReferenceHints | null;
 };
 
 export type UnsupportedRow = {
@@ -59,6 +66,12 @@ export type DocumentFetcher = (
   docId: string
 ) => Promise<Record<string, unknown> | null>;
 
+/** Builds the name hints for a document; injectable for database-free tests. */
+export type HintCollector = (
+  collection: string,
+  doc: Record<string, unknown>
+) => Promise<ReferenceHints | null>;
+
 const defaultFetcher: DocumentFetcher = async (collection, docId) => {
   const model = getModelForCollection(collection);
   if (!model) return null;
@@ -73,7 +86,8 @@ const defaultFetcher: DocumentFetcher = async (collection, docId) => {
 
 export async function buildPushOperations(
   rows: ISyncOutboxDocument[],
-  fetchDoc: DocumentFetcher = defaultFetcher
+  fetchDoc: DocumentFetcher = defaultFetcher,
+  collectHints: HintCollector = collectReferenceHints
 ): Promise<BuildResult> {
   // `fetchDoc` replaces the model lookup; `getModelForCollection` is still used
   // to reject collections the center does not accept at all.
@@ -101,6 +115,8 @@ export async function buildPushOperations(
       doc._id = first.docId;
     }
 
+    const references = doc ? await collectHints(first.collectionName, doc) : null;
+
     // Actor attribution: the newest marker with a known actor wins, so a change
     // is always attributed to the user whose action produced it last.
     const actorRow = group.find((row) => row.actorUserId);
@@ -122,6 +138,7 @@ export async function buildPushOperations(
       docVersion: versions.length > 0 ? versions[versions.length - 1] : null,
       attempts: group.reduce((max, row) => Math.max(max, row.attempts ?? 0), 0),
       doc: doc ? stripForSync(doc, first.collectionName) : null,
+      references,
     });
   }
 
