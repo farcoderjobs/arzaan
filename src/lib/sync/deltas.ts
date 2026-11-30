@@ -56,11 +56,14 @@ export async function collectDeltas(
       ? new Date(sinceRaw)
       : new Date(0);
 
-    const rows = await model
+    const query = model
       .find({ ...branchCondition(node), updatedAt: { $gt: since } })
       .sort({ updatedAt: 1 })
-      .limit(limit)
-      .lean();
+      .limit(limit);
+    // `passwordHash` is `select: false`; without it a pulled user can never log
+    // in offline. Hashes are replicated on purpose — see the users policy.
+    if (collection === "users") query.select("+passwordHash");
+    const rows = await query.lean();
 
     docs[collection] = rows.map((row) =>
       stripForSync({ ...(row as unknown as Record<string, unknown>) }, collection)

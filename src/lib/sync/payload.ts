@@ -62,7 +62,12 @@ export type DocumentFetcher = (
 const defaultFetcher: DocumentFetcher = async (collection, docId) => {
   const model = getModelForCollection(collection);
   if (!model) return null;
-  const raw = await model.findById(docId).lean();
+  const query = model.findById(docId);
+  // `passwordHash` is `select: false`, so a plain read silently drops it. User
+  // hashes are replicated on purpose (offline login, center trust), so ask for
+  // it explicitly on the users collection.
+  if (collection === "users") query.select("+passwordHash");
+  const raw = await query.lean();
   return raw ? (raw as unknown as Record<string, unknown>) : null;
 };
 
