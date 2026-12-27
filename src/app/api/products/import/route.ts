@@ -27,6 +27,7 @@ const TEMPLATE_HEADERS = [
   "Description",
   "Purchase Source",
   "Add to Online",
+  "Status",
 ];
 
 const HEADER_ALIASES: Record<string, string[]> = {
@@ -129,17 +130,29 @@ async function resolveDepartment(name: string, cache: Map<string, mongoose.Types
   return id;
 }
 
-const PURCHASE_SOURCES = ["local", "import"];
+// Same choices as the Add product form.
+const PURCHASE_SOURCE_OPTIONS: Array<{ label: string; value: "" | "local" | "import" }> = [
+  { label: "Not set", value: "" },
+  { label: "Local", value: "local" },
+  { label: "Import (China)", value: "import" },
+];
 
-function templateRows(departmentName: string): (string | number)[][] {
+function parsePurchaseSource(value: string): "local" | "import" | null {
+  const key = value.trim().toLowerCase();
+  if (key.startsWith("import")) return "import";
+  if (key === "local" || key.startsWith("local")) return "local";
+  return null;
+}
+
+function templateRows(departmentName: string, categoryName: string, brandName: string): (string | number)[][] {
   const header = [...TEMPLATE_HEADERS];
   const sample: Record<string, string | number> = {
     Name: "Sample Product",
     SKU: "SAMPLE-001",
     Barcode: "",
     "Barcode Label": "",
-    Category: "General",
-    Brand: "Sample Brand",
+    Category: categoryName,
+    Brand: brandName,
     Department: departmentName,
     "Purchase Price": 100,
     "Selling Price": 150,
@@ -148,8 +161,9 @@ function templateRows(departmentName: string): (string | number)[][] {
     "Discount %": 0,
     "Minimum Stock": 5,
     Description: "Example row. Delete it before import if not needed.",
-    "Purchase Source": "local",
+    "Purchase Source": "Local",
     "Add to Online": "No",
+    Status: "Active",
   };
   return [header, header.map((key) => sample[key] ?? "")];
 }
@@ -168,23 +182,34 @@ export async function GET(req: NextRequest) {
       return NextResponse.json(badRequest("Use ?template=1 to download the template"), { status: 400 });
     }
 
-    // Dropdown values come from the database (active departments) and the
-    // supported purchase sources.
-    const departments = await Department.find({ status: "active" })
-      .sort({ name: 1 })
-      .select("name")
-      .lean();
-    const departmentNames = [
-      ...new Set(departments.map((d) => String(d.name ?? "").trim()).filter(Boolean)),
+    // Dropdown values come from the database, like the Add product form.
+    const [departments, categories, brands] = await Promise.all([
+      Department.find({ status: "active" }).sort({ name: 1 }).select("name").lean(),
+      Category.find({ status: "active" }).sort({ name: 1 }).select("name").lean(),
+      Brand.find({ status: "active" }).sort({ name: 1 }).select("name").lean(),
+    ]);
+    const names = (rows: Array<{ name?: string }>) => [
+      ...new Set(rows.map((r) => String(r.name ?? "").trim()).filter(Boolean)),
     ];
+    const departmentNames = names(departments);
+    const categoryNames = names(categories);
+    const brandNames = names(brands);
     // "Shop (no department)" is always a valid choice, like in the product form.
     const departmentChoices = [NO_DEPARTMENT_LABEL, ...departmentNames];
 
     const header = TEMPLATE_HEADERS;
-    const rows = templateRows(departmentNames[0] ?? NO_DEPARTMENT_LABEL);
+    const rows = templateRows(
+      departmentNames[0] ?? NO_DEPARTMENT_LABEL,
+      categoryNames[0] ?? "General",
+      brandNames[0] ?? ""
+    );
     const file = buildXlsx(rows, "Products", [
+      { column: header.indexOf("Category"), values: categoryNames, errorStyle: "warning", prompt: "Pick a category, or type a new one." },
+      { column: header.indexOf("Brand"), values: brandNames, errorStyle: "warning", prompt: "Pick a brand, or type a new one. Leave empty for no brand." },
       { column: header.indexOf("Department"), values: departmentChoices },
-      { column: header.indexOf("Purchase Source"), values: PURCHASE_SOURCES },
+      { column: header.indexOf("Status"), values: ["Active", "Inactive"] },
+      { column: header.indexOf("Purchase Source"), values: PURCHASE_SOURCE_OPTIONS.map((o) => o.label) },
+      { column: header.indexOf("Add to Online"), values: ["Yes", "No"] },
     ]);
     return new NextResponse(file as unknown as BodyInit, {
       status: 200,
@@ -337,8 +362,7 @@ export async function POST(req: NextRequest) {
       const discount = Math.min(100, Math.max(0, parseNumber(cell(row, "discount")) ?? 0));
       const minimumStock = Math.max(0, Math.floor(parseNumber(cell(row, "minimumStock")) ?? 0));
       const description = cell(row, "description");
-      const sourceRaw = cell(row, "purchaseSource").toLowerCase();
-      const purchaseSource = sourceRaw === "import" || sourceRaw === "local" ? sourceRaw : null;
+      const purchaseSource = parsePurchaseSource(cell(row, "purchaseSource"));
       const statusRaw = cell(row, "status").toLowerCase();
       const status = statusRaw === "inactive" ? "inactive" : "active";
       const addToOnline = parseBool(cell(row, "addToOnline"));

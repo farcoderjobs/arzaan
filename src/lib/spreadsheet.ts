@@ -136,6 +136,13 @@ export type XlsxDropdown = {
   fromRow?: number;
   /** Last data row that accepts a choice (1-based, default 1000). */
   toRow?: number;
+  /**
+   * What Excel does with a typed value that is not in the list:
+   * "stop" (default) rejects it, "warning" asks first, "information" only tells.
+   */
+  errorStyle?: "stop" | "warning" | "information";
+  /** Hint shown when a cell is selected (optional). */
+  prompt?: string;
 };
 
 function cellXml(value: CellValue, ref: string): string {
@@ -183,7 +190,10 @@ export function buildXlsx(rows: CellValue[][], sheetName = "Products", dropdowns
           const sqref = `${columnName(d.column)}${d.fromRow ?? 2}:${columnName(d.column)}${d.toRow ?? 1000}`;
           return (
             `<dataValidation type="list" allowBlank="1" showDropDown="0" showErrorMessage="1" ` +
-            `errorTitle="Invalid value" error="Choose a value from the list." sqref="${sqref}">` +
+            `errorStyle="${d.errorStyle ?? "stop"}" ` +
+            `errorTitle="Not in the list" error="Choose a value from the list, or type a new one." ` +
+            (d.prompt ? `showInputMessage="1" promptTitle="Choose a value" prompt="${xmlEscape(d.prompt)}" ` : "") +
+            `sqref="${sqref}">` +
             `<formula1>Lists!$${letter}$2:$${letter}$${d.values.length + 1}</formula1></dataValidation>`
           );
         })
