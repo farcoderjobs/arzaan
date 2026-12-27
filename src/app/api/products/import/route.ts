@@ -111,9 +111,14 @@ async function resolveOrCreateBrand(name: string, cache: Map<string, mongoose.Ty
   return id;
 }
 
+// Label for products that belong to the shop but to no department.
+const NO_DEPARTMENT_LABEL = "Shop (no department)";
+const NO_DEPARTMENT_KEYS = ["shop (no department)", "shop", "no department", "none", "unassigned"];
+
 async function resolveDepartment(name: string, cache: Map<string, mongoose.Types.ObjectId | null>) {
   const key = name.trim().toLowerCase();
   if (!key) return null;
+  if (NO_DEPARTMENT_KEYS.includes(key)) return null;
   if (cache.has(key)) return cache.get(key)!;
   const department = await Department.findOne({
     name: { $regex: `^${escapeRegex(name.trim())}$`, $options: "i" },
@@ -172,11 +177,13 @@ export async function GET(req: NextRequest) {
     const departmentNames = [
       ...new Set(departments.map((d) => String(d.name ?? "").trim()).filter(Boolean)),
     ];
+    // "Shop (no department)" is always a valid choice, like in the product form.
+    const departmentChoices = [NO_DEPARTMENT_LABEL, ...departmentNames];
 
     const header = TEMPLATE_HEADERS;
-    const rows = templateRows(departmentNames[0] ?? "");
+    const rows = templateRows(departmentNames[0] ?? NO_DEPARTMENT_LABEL);
     const file = buildXlsx(rows, "Products", [
-      { column: header.indexOf("Department"), values: departmentNames },
+      { column: header.indexOf("Department"), values: departmentChoices },
       { column: header.indexOf("Purchase Source"), values: PURCHASE_SOURCES },
     ]);
     return new NextResponse(file as unknown as BodyInit, {
