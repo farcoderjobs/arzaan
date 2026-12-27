@@ -16,6 +16,12 @@ interface StockRow {
   reorderPoint: number;
   costPrice: number;
   sellingPrice: number;
+  /** Stock × unit purchase price. */
+  purchaseValue: number;
+  /** Stock × unit selling price. */
+  sellingValue: number;
+  shopPurchaseValue: number;
+  shopSellingValue: number;
   value: number;
   retailValue: number;
 }
@@ -54,14 +60,20 @@ export function InventoryReportClient() {
       summary={(data) => {
         const view = String(data.view ?? "stock");
         const s = (data.summary ?? {}) as Record<string, number>;
-        if (view === "valuation" && s.totalValue !== undefined) {
-          return [
-            { label: "Stock value (cost)", value: money(s.totalValue), tone: "blue" },
-            { label: "Products listed", value: String(data.total ?? 0) },
-          ];
-        }
         if (view === "movements") {
           return [{ label: "Net units moved", value: String(s.units ?? 0) }];
+        }
+        if (s.shopPurchaseValue !== undefined) {
+          return [
+            { label: "Shop purchase value", value: money(s.shopPurchaseValue), tone: "blue" },
+            { label: "Shop selling value", value: money(s.shopSellingValue ?? 0), tone: "green" },
+            { label: "Total purchase value (all locations)", value: money(s.totalPurchaseValue ?? 0) },
+            { label: "Total selling value (all locations)", value: money(s.totalSellingValue ?? 0) },
+            ...(view === "valuation" && s.totalValue !== undefined
+              ? [{ label: "Stock value (cost)", value: money(s.totalValue), tone: "blue" as const }]
+              : []),
+            { label: "Products listed", value: String(data.total ?? 0) },
+          ];
         }
         return [];
       }}
@@ -113,7 +125,15 @@ export function InventoryReportClient() {
           // single-piece price for that sellable product.
           return !isMovement(String((r as MovementRow).movementType ?? "")) ? money(s.sellingPrice ?? 0) : "—";
         } },
-        { key: "value", header: "Value", align: "right", render: (r) => {
+        { key: "purchaseValue", header: "Purchase Value", align: "right", render: (r) => {
+          const s = r as StockRow;
+          return !isMovement(String((r as MovementRow).movementType ?? "")) ? money(s.purchaseValue ?? 0) : "—";
+        } },
+        { key: "sellingValue", header: "Selling Value", align: "right", render: (r) => {
+          const s = r as StockRow;
+          return !isMovement(String((r as MovementRow).movementType ?? "")) ? money(s.sellingValue ?? 0) : "—";
+        } },
+        { key: "value", header: "Cost Value", align: "right", render: (r) => {
           const s = r as StockRow;
           return !isMovement(String((r as MovementRow).movementType ?? "")) ? money(s.value) : "—";
         } },

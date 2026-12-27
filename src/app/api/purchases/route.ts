@@ -43,6 +43,8 @@ const purchaseItemSchema = z.object({
 
 const createPurchaseSchema = z.object({
   supplierId: z.string().min(1, "Supplier is required"),
+  /** Supplier invoice number (optional human reference). */
+  invoiceNumber: z.string().trim().max(100).default(""),
   /** Import (China) stock is owner/manager-controlled; Local is the default. */
   purchaseSource: z.enum(["import", "local"]).default("local"),
   /**
@@ -81,11 +83,19 @@ export async function GET(req: NextRequest) {
     const supplierId = searchParams.get("supplierId")?.trim() ?? "";
     const status = searchParams.get("status")?.trim() ?? "";
     const source = searchParams.get("source")?.trim() ?? "";
+    const search = searchParams.get("search")?.trim() ?? "";
 
     const query: Record<string, unknown> = {};
     if (status) query.status = status;
     if (supplierId) query.supplierId = supplierId;
     if (source === "import" || source === "local") query.purchaseSource = source;
+    if (search) {
+      const term = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      query.$or = [
+        { purchaseNumber: { $regex: term, $options: "i" } },
+        { invoiceNumber: { $regex: term, $options: "i" } },
+      ];
+    }
 
     const total = await Purchase.countDocuments(query);      const purchases = await Purchase.find(query)
       .populate<{ supplierId: { name: string } }>("supplierId", "name")
@@ -271,7 +281,8 @@ export async function POST(req: NextRequest) {
           sku: product.sku,
           quantity: item.quantity,
           purchasePrice: item.purchasePrice,
-          sellingPrice: product.sellingPrice,
+          // A selling price entered on the purchase line updates the product price.
+          sellingPrice: item.sellingPrice > 0 ? item.sellingPrice : product.sellingPrice,
           discount: item.discount,
           tax: item.tax,
           subtotal: itemSubtotal,
@@ -290,6 +301,7 @@ export async function POST(req: NextRequest) {
 
       const purchase = await Purchase.create({
         purchaseNumber,
+        invoiceNumber: data.invoiceNumber.trim(),
         supplierId: data.supplierId,
         branchId: supplier.branchId ?? null,
         purchaseSource: data.purchaseSource,
@@ -327,6 +339,14 @@ export async function POST(req: NextRequest) {
           note: `Purchase ${purchaseNumber}`,
           userId: user.id,
         });
+      }
+
+      // Update product prices from the purchase (purchase cost + selling price).
+      for (const item of itemsWithSnapshot) {
+        await Product.updateOne(
+          { _id: item.productId },
+          { $set: { costPrice: item.purchasePrice, sellingPrice: item.sellingPrice } }
+        );
       }
 
       // Supplier transaction for the purchase

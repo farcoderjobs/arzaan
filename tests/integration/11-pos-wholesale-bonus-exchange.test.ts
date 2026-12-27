@@ -214,7 +214,7 @@ describe("POS wholesale, reward credit and exchanges", () => {
   });
 
   describe("customer reward credit", () => {
-    it("earns 1% on net merchandise, shows the balance and is idempotent on replay", async () => {
+    it("earns the shop-wide 2% on net merchandise even when the customer has a legacy per-customer rate, shows the balance and is idempotent on replay", async () => {
       const product = await seedProduct(1000, 800);
       const customer = await seedCustomer({ bonusPercent: 1 });
       const clientTransactionId = `bonus-${tag("idem")}`;
@@ -230,14 +230,14 @@ describe("POS wholesale, reward credit and exchanges", () => {
         })
       );
       expect(sale.status).toBe(201);
-      expect(sale.body.data.bonusEarned).toBe(20);
+      expect(sale.body.data.bonusEarned).toBe(40);
 
       const after = await Customer.findById(customer._id).lean();
-      expect(after?.bonusBalance).toBe(20);
+      expect(after?.bonusBalance).toBe(40);
       const ledger = await CustomerBonusTransaction.find({ customerId: customer._id }).lean();
       expect(ledger).toHaveLength(1);
       expect(ledger[0].type).toBe("EARN");
-      expect(ledger[0].amount).toBe(20);
+      expect(ledger[0].amount).toBe(40);
 
       // Replaying the same checkout returns the same sale and never re-credits.
       const replay = await api(admin.token).post(
@@ -252,11 +252,11 @@ describe("POS wholesale, reward credit and exchanges", () => {
       );
       expect(replay.status).toBe(200);
       expect(await CustomerBonusTransaction.countDocuments({ customerId: customer._id })).toBe(1);
-      expect((await Customer.findById(customer._id).lean())?.bonusBalance).toBe(20);
+      expect((await Customer.findById(customer._id).lean())?.bonusBalance).toBe(40);
 
       const detail = await api(admin.token).get(`/api/customers/${customer._id}`);
       expect(detail.status).toBe(200);
-      expect(detail.body.bonusBalance).toBe(20);
+      expect(detail.body.bonusBalance).toBe(40);
       expect(detail.body.bonusLedger.entries[0].type).toBe("EARN");
     });
 
@@ -291,11 +291,11 @@ describe("POS wholesale, reward credit and exchanges", () => {
       );
       expect(sale.status).toBe(201);
       expect(sale.body.data.bonusRedeemed).toBe(10);
-      // 100 − 10 bonus = 90 base; 1% earns 0.90 on top.
-      expect(sale.body.data.bonusEarned).toBe(0.9);
+      // 100 − 10 bonus = 90 base; the shop-wide 2% earns 1.80 on top.
+      expect(sale.body.data.bonusEarned).toBe(1.8);
 
       const after = await Customer.findById(customer._id).lean();
-      expect(round2(after?.bonusBalance ?? 0)).toBe(10.9);
+      expect(round2(after?.bonusBalance ?? 0)).toBe(11.8);
 
       // Credit/debt ledger is untouched by reward credit.
       const customerDetail = await api(admin.token).get(`/api/customers/${customer._id}`);
@@ -331,7 +331,7 @@ describe("POS wholesale, reward credit and exchanges", () => {
         })
       );
       expect(sale.status).toBe(201);
-      expect((await Customer.findById(customer._id).lean())?.bonusBalance).toBe(20);
+      expect((await Customer.findById(customer._id).lean())?.bonusBalance).toBe(40);
 
       const lookup = await api(admin.token).get(`/api/pos/sales-lookup?invoice=${encodeURIComponent(sale.body.data.invoiceNumber)}`);
       expect(lookup.status).toBe(200);
@@ -345,7 +345,7 @@ describe("POS wholesale, reward credit and exchanges", () => {
         note: customer.tag,
       });
       expect(first.status).toBe(201);
-      expect(first.body.data.bonusReversed).toBe(10);
+      expect(first.body.data.bonusReversed).toBe(20);
 
       const second = await api(admin.token).post("/api/sales-returns", {
         saleId: sale.body.data.id,
@@ -355,7 +355,7 @@ describe("POS wholesale, reward credit and exchanges", () => {
         note: customer.tag,
       });
       expect(second.status).toBe(201);
-      expect(second.body.data.bonusReversed).toBe(10);
+      expect(second.body.data.bonusReversed).toBe(20);
 
       // A third return is impossible; no extra reversal can ever be issued.
       const third = await api(admin.token).post("/api/sales-returns", {
@@ -369,7 +369,7 @@ describe("POS wholesale, reward credit and exchanges", () => {
       expect(third.body.error.code).toBe("EXCEEDS_SOLD_QUANTITY");
 
       const returns = await SaleReturn.find({ saleId: sale.body.data.id, status: "approved" }).lean();
-      expect(returns.reduce((s, r) => s + (r.bonusReversed ?? 0), 0)).toBe(20);
+      expect(returns.reduce((s, r) => s + (r.bonusReversed ?? 0), 0)).toBe(40);
     });
 
     it("reports earned, redeemed and reversed reward credit separately", async () => {

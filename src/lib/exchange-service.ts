@@ -34,6 +34,7 @@ export type ExchangeReplacement = {
     productId: string;
     quantity: number;
     unitDiscount: number;
+    unitDiscountType?: "amount" | "percent";
     barcode?: string;
     flavour?: string;
   }>;

@@ -19,6 +19,7 @@ interface Offer {
   percentage: number;
   startDate: string;
   endDate: string;
+  allProducts: boolean;
   departmentIds: string[];
   departmentNames: string[];
   categoryIds: string[];
@@ -40,6 +41,7 @@ const emptyForm = {
   startDate: "",
   endDate: "",
   status: "active" as "active" | "inactive",
+  allProducts: false,
   departmentIds: [] as string[],
   categoryIds: [] as string[],
   productIds: [] as string[],
@@ -57,12 +59,14 @@ function MultiSelect({
   options,
   selected,
   onChange,
+  onSearch,
 }: {
   label: string;
   hint?: string;
   options: Option[];
   selected: string[];
   onChange: (next: string[]) => void;
+  onSearch?: (term: string) => void;
 }) {
   const [search, setSearch] = useState("");
   const term = search.trim().toLowerCase();
@@ -76,7 +80,11 @@ function MultiSelect({
         <div className="border-b border-slate-100 p-2">
           <Input
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              const value = e.target.value;
+              setSearch(value);
+              onSearch?.(value.trim());
+            }}
             placeholder="Search..."
             aria-label={`Search ${label}`}
           />
@@ -174,9 +182,9 @@ export function DiscountsClient({ canManage }: DiscountsClientProps) {
       if (prodRes.ok) {
         const data = await prodRes.json();
         setProducts(
-          ((data.products ?? []) as Array<{ _id: string; name: string; sku?: string }>).map((p) => ({
+          ((data.products ?? []) as Array<{ _id: string; name: string; sku?: string; barcode?: string }>).map((p) => ({
             value: p._id,
-            label: p.sku ? `${p.name} (${p.sku})` : p.name,
+            label: `${p.name}${p.sku ? ` (${p.sku})` : ""}${p.barcode ? ` · ${p.barcode}` : ""}`,
           }))
         );
       }
@@ -189,6 +197,27 @@ export function DiscountsClient({ canManage }: DiscountsClientProps) {
     void load();
     void loadTargets();
   }, [load, loadTargets]);
+
+  /** Server-side product search so name, SKU and barcode all work across the full catalog. */
+  const searchProducts = useCallback(async (term: string) => {
+    if (!term) return;
+    try {
+      const res = await fetch(`/api/products?search=${encodeURIComponent(term)}&status=active&perPage=50`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const found = ((data.products ?? []) as Array<{ _id: string; name: string; sku?: string; barcode?: string }>).map((p) => ({
+        value: p._id,
+        label: `${p.name}${p.sku ? ` (${p.sku})` : ""}${p.barcode ? ` · ${p.barcode}` : ""}`,
+      }));
+      setProducts((prev) => {
+        const map = new Map(prev.map((p) => [p.value, p]));
+        for (const option of found) map.set(option.value, option);
+        return [...map.values()];
+      });
+    } catch {
+      // Keep the existing options if the search request fails.
+    }
+  }, []);
 
   const openCreate = () => {
     setEditing(null);
@@ -207,10 +236,20 @@ export function DiscountsClient({ canManage }: DiscountsClientProps) {
       startDate: offer.startDate.slice(0, 10),
       endDate: offer.endDate.slice(0, 10),
       status: offer.status,
+      allProducts: offer.allProducts === true,
       departmentIds: offer.departmentIds,
       categoryIds: offer.categoryIds,
       productIds: offer.productIds,
     });
+    if (offer.productIds.length > 0) {
+      setProducts((prev) => {
+        const map = new Map(prev.map((p) => [p.value, p]));
+        offer.productIds.forEach((id, index) => {
+          if (!map.has(id)) map.set(id, { value: id, label: offer.productNames[index] ?? id });
+        });
+        return [...map.values()];
+      });
+    }
     setErrors({});
     setModalOpen(true);
   };
@@ -227,8 +266,11 @@ export function DiscountsClient({ canManage }: DiscountsClientProps) {
     if (form.startDate && form.endDate && form.endDate < form.startDate) {
       errs.endDate = "End date cannot be before the start date";
     }
-    if (form.departmentIds.length + form.categoryIds.length + form.productIds.length === 0) {
-      errs.targets = "Select at least one department, category or product";
+    if (
+      !form.allProducts &&
+      form.departmentIds.length + form.categoryIds.length + form.productIds.length === 0
+    ) {
+      errs.targets = "Select all products or at least one department, category or product";
     }
     setErrors(errs);
     return Object.keys(errs).length === 0;
@@ -245,9 +287,10 @@ export function DiscountsClient({ canManage }: DiscountsClientProps) {
         startDate: form.startDate,
         endDate: form.endDate,
         status: form.status,
-        departmentIds: form.departmentIds,
-        categoryIds: form.categoryIds,
-        productIds: form.productIds,
+        allProducts: form.allProducts,
+        departmentIds: form.allProducts ? [] : form.departmentIds,
+        categoryIds: form.allProducts ? [] : form.categoryIds,
+        productIds: form.allProducts ? [] : form.productIds,
       };
       const res = await fetch("/api/discounts", {
         method: mode === "edit" ? "PUT" : "POST",
@@ -319,6 +362,7 @@ export function DiscountsClient({ canManage }: DiscountsClientProps) {
   };
 
   const targetSummary = (offer: Offer) => {
+    if (offer.allProducts) return "All products";
     const parts: string[] = [];
     if (offer.departmentIds.length > 0) {
       parts.push(
@@ -441,7 +485,7 @@ export function DiscountsClient({ canManage }: DiscountsClientProps) {
       <Breadcrumbs items={[{ label: "Discounts" }]} />
       <PageHeader
         title="Discounts"
-        description="Time-boxed percentage offers for departments, categories and products — applied automatically at the POS"
+        description="Time-boxed percentage offers for all products, departments, categories or individual products — applied automatically at the POS"
         actions={
           canManage ? (
             <Button onClick={openCreate}>
@@ -531,31 +575,47 @@ export function DiscountsClient({ canManage }: DiscountsClientProps) {
             </FormField>
           </div>
 
+          <label className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-800">
+            <input
+              type="checkbox"
+              checked={form.allProducts}
+              onChange={(e) => setForm({ ...form, allProducts: e.target.checked })}
+              className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500/40"
+            />
+            All products
+            <span className="text-xs font-normal text-slate-500">(every product in the catalog gets this offer)</span>
+          </label>
+
           {errors.targets && (
             <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{errors.targets}</p>
           )}
 
-          <MultiSelect
-            label="Departments"
-            hint="Every product in the selected departments receives this offer."
-            options={departments}
-            selected={form.departmentIds}
-            onChange={(departmentIds) => setForm({ ...form, departmentIds })}
-          />
-          <MultiSelect
-            label="Categories"
-            hint="Every product in the selected categories receives this offer."
-            options={categories}
-            selected={form.categoryIds}
-            onChange={(categoryIds) => setForm({ ...form, categoryIds })}
-          />
-          <MultiSelect
-            label="Products"
-            hint="Only the selected products receive this offer. A product matched by any list is discounted once, at the highest offer."
-            options={products}
-            selected={form.productIds}
-            onChange={(productIds) => setForm({ ...form, productIds })}
-          />
+          {!form.allProducts && (
+            <>
+              <MultiSelect
+                label="Departments"
+                hint="Every product in the selected departments receives this offer."
+                options={departments}
+                selected={form.departmentIds}
+                onChange={(departmentIds) => setForm({ ...form, departmentIds })}
+              />
+              <MultiSelect
+                label="Categories"
+                hint="Every product in the selected categories receives this offer."
+                options={categories}
+                selected={form.categoryIds}
+                onChange={(categoryIds) => setForm({ ...form, categoryIds })}
+              />
+              <MultiSelect
+                label="Products"
+                hint="Only the selected products receive this offer. Search by name, SKU or barcode. A product matched by any list is discounted once, at the highest offer."
+                options={products}
+                selected={form.productIds}
+                onChange={(productIds) => setForm({ ...form, productIds })}
+                onSearch={(term) => void searchProducts(term)}
+              />
+            </>
+          )}
         </div>
       </Modal>
 

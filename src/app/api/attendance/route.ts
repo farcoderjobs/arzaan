@@ -82,14 +82,12 @@ export async function GET(req: NextRequest) {
 
     const policy = await getPayrollPolicy(branchId);
 
-    // Employees may see their own attendance only; managers/admins see the shop.
+    // Return all active employees of the shop; an optional userId filters to one.
     const userQuery: Record<string, unknown> = {
       branchId: new mongoose.Types.ObjectId(branchId),
       status: "active",
     };
-    if (!canManage) {
-      userQuery._id = new mongoose.Types.ObjectId(requestedUser && requestedUser === user.id ? requestedUser : user.id);
-    } else if (requestedUser) {
+    if (requestedUser) {
       userQuery._id = new mongoose.Types.ObjectId(requestedUser);
     }
 

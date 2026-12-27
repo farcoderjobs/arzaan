@@ -71,6 +71,8 @@ export type CompleteSaleInput = {
     productId: string;
     quantity: number;
     unitDiscount: number;
+    /** Each line chooses its own discount type (independent from sale discount). */
+    unitDiscountType?: "amount" | "percent";
     pricingMode?: SalePricingMode;
     /** Scanned barcode, validated against the product on the server. */
     barcode?: string;
@@ -412,6 +414,7 @@ export async function prepareSale(
             productId: item.productId,
             quantity: item.quantity,
             unitDiscount: item.unitDiscount,
+            unitDiscountType: item.unitDiscountType ?? input.discountType,
             offerDiscountPercent: offerDiscounts.get(item.productId)?.percentage ?? 0,
           },
         ],
@@ -486,6 +489,8 @@ export async function prepareSale(
         departmentName: departmentId ? departmentNames.get(departmentId) ?? "" : "",
         barcode: requestLine?.barcode ?? "",
         flavour: requestLine?.flavour ?? "",
+        unitDiscount: requestLine?.unitDiscount ?? 0,
+        unitDiscountType: requestLine?.unitDiscountType ?? input.discountType,
       };
     }),
     ...directTotals.items,
@@ -695,7 +700,8 @@ export async function prepareSale(
     // redemption, the credit this sale creates is spendable on this sale.
     if (customer && input.grantBonus !== false) {
       const earn = computeCustomerBonus({
-        customerBonusPercent: customer.bonusPercent,
+        // Customer bonus is configured once in Settings and applies to every customer.
+        customerBonusPercent: settings.customerBonusDefaultPercent,
         lines: bonusLines,
         saleTotal: totals.total,
         paymentMethods: input.payments.filter((p) => p.method !== "bonus").map((p) => p.method),
@@ -808,7 +814,7 @@ export async function prepareSale(
     bonusRedeemed,
     bonusEarned,
     bonusEarnBase,
-    bonusPercent: customer?.bonusPercent ?? 0,
+    bonusPercent: customer ? settings.customerBonusDefaultPercent : 0,
     expiredOverride: expiredOverrideUsed,
     wholesaleLines,
     customerBonusBalance: customer?.bonusBalance ?? 0,

@@ -2,23 +2,23 @@ import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
 import { z } from "zod";
 import { connectDB } from "@/lib/mongodb";
-import { StoreOrder, StoreProduct } from "@/models";
+import { StoreOrder, Product } from "@/models";
 import { badRequest } from "@/lib/api";
 import { round2 } from "@/lib/commerce";
 import { getLicenseState } from "@/lib/license";
+import { getStockForProducts } from "@/lib/sales-service";
+import { getReservedOnlineQuantities } from "@/lib/store-catalog";
 
 /**
  * POST /api/store/orders  (PUBLIC — storefront checkout)
  *
- * The client only sends product ids + quantities; prices and the order total
- * are recomputed server-side from the StoreProduct rows so a tampered cart
- * can never change what is charged. Stock is decremented with a conditional
- * update so two buyers racing for the last unit cannot oversell it.
+ * Prices are recomputed server-side from the same Product rows the POS uses.
+ * Units in open online orders are reserved, so the storefront stock is
+ * inventory stock minus reserved units.
  */
 
 const checkoutSchema = z.object({
   customerName: z.string().trim().min(2, "Name is required").max(120),
-  // Store orders are phone-confirmed, so the phone number is mandatory.
   phone: z
     .string()
     .trim()
@@ -40,8 +40,6 @@ const checkoutSchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
-  // Checkout is part of the installed build, so an expired licence refuses the
-  // order here as well as on the storefront page.
   const license = await getLicenseState();
   if (license.blocked) {
     return NextResponse.json(
@@ -63,7 +61,6 @@ export async function POST(req: NextRequest) {
         const path = err.path.join(".");
         fieldErrors[path] = err.message;
       }
-      // Surface the first cart/product error at the top level for the UI.
       const first = parsed.error.errors[0];
       return NextResponse.json(badRequest(first?.message ?? "Validation failed", fieldErrors), {
         status: 400,
@@ -72,7 +69,6 @@ export async function POST(req: NextRequest) {
 
     const body = parsed.data;
 
-    // Merge duplicate lines defensively (same product twice in one cart).
     const qtyByProduct = new Map<string, number>();
     for (const item of body.items) {
       if (!mongoose.Types.ObjectId.isValid(item.productId)) {
@@ -83,9 +79,18 @@ export async function POST(req: NextRequest) {
       qtyByProduct.set(item.productId, (qtyByProduct.get(item.productId) ?? 0) + item.quantity);
     }
 
-    const productIds = Array.from(qtyByProduct.keys()).map((id) => new mongoose.Types.ObjectId(id));
-    const products = await StoreProduct.find({ _id: { $in: productIds }, status: "active" });
+    const ids = Array.from(qtyByProduct.keys());
+    const products = await Product.find({
+      _id: { $in: ids.map((id) => new mongoose.Types.ObjectId(id)) },
+      status: "active",
+      addToOnline: true,
+    });
     const productMap = new Map(products.map((p) => [p._id.toString(), p]));
+
+    const [stockMap, reservedMap] = await Promise.all([
+      getStockForProducts(ids, null),
+      getReservedOnlineQuantities(ids),
+    ]);
 
     const lineItems: Array<{
       productId: mongoose.Types.ObjectId;
@@ -102,56 +107,42 @@ export async function POST(req: NextRequest) {
           status: 400,
         });
       }
-      if (product.stock < quantity) {
+      const available = Math.max(0, (stockMap.get(productId) ?? 0) - (reservedMap.get(productId) ?? 0));
+      if (available < quantity) {
         return NextResponse.json(
           badRequest(
-            product.stock === 0
+            available === 0
               ? `"${product.name}" is sold out`
-              : `Only ${product.stock} left of "${product.name}"`
+              : `Only ${available} left of "${product.name}"`
           ),
           { status: 400 }
         );
       }
-      const lineTotal = round2(product.price * quantity);
-      subtotal = round2(subtotal + lineTotal);
+      const price = product.sellingPrice ?? 0;
+      subtotal = round2(subtotal + round2(price * quantity));
       lineItems.push({
         productId: product._id,
         name: product.name,
-        price: product.price,
+        price,
         quantity,
       });
     }
 
-    // Order number: WEB-YYYYMMDD-XXXX (time-slice + random suffix, readable on calls).
     const now = new Date();
     const day = now.toISOString().slice(0, 10).replace(/-/g, "");
     const suffix = Math.floor(1000 + Math.random() * 9000);
     const orderNumber = `WEB-${day}-${suffix}`;
 
-    // Decrement stock atomically per line; abort (no partial order) if raced.
     const session = await mongoose.startSession();
-    let order: {
-      id: string;
-      orderNumber: string;
-      total: number;
-    };
+    let order: { id: string; orderNumber: string; total: number };
     try {
       await session.withTransaction(async () => {
-        for (const [productId, quantity] of qtyByProduct.entries()) {
-          const res = await StoreProduct.updateOne(
-            { _id: new mongoose.Types.ObjectId(productId), stock: { $gte: quantity } },
-            { $inc: { stock: -quantity } },
-            { session }
-          );
-          if (res.modifiedCount === 0) {
-            const p = productMap.get(productId);
-            throw new Error(
-              p && p.stock === 0
-                ? `"${p.name}" just sold out`
-                : `Not enough stock left for "${p?.name ?? "an item"}"`
-            );
-          }
-        }
+        // Serialize concurrent orders on the same products.
+        await Product.updateMany(
+          { _id: { $in: lineItems.map((i) => i.productId) } },
+          { $inc: { stockVersion: 1 } },
+          { session }
+        );
 
         const docs = await StoreOrder.create(
           [
@@ -176,12 +167,6 @@ export async function POST(req: NextRequest) {
           total: docs[0].total,
         };
       });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "";
-      if (message) {
-        return NextResponse.json(badRequest(message), { status: 400 });
-      }
-      throw err;
     } finally {
       await session.endSession();
     }

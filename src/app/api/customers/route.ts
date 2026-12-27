@@ -18,9 +18,8 @@ const createSchema = z.object({
   address: z.string().max(500).default(""),
   notes: z.string().max(2000).default(""),
   status: z.enum(["active", "inactive"]).default("active"),
-  /** Admin-controlled wholesale eligibility and reward percentage. */
+  /** Admin-controlled wholesale eligibility. Customer bonus rate lives only in Settings. */
   wholesaleEligible: z.boolean().optional(),
-  bonusPercent: z.number().min(0, "Bonus percent cannot be negative").max(100, "Bonus percent cannot exceed 100").optional(),
   branchId: z.string().nullable().optional(),
 });
 
@@ -144,10 +143,8 @@ export async function POST(req: NextRequest) {
       customer.status = data.status;
       const before = {
         wholesaleEligible: customer.wholesaleEligible,
-        bonusPercent: customer.bonusPercent,
       };
       if (data.wholesaleEligible !== undefined) customer.wholesaleEligible = data.wholesaleEligible;
-      if (data.bonusPercent !== undefined) customer.bonusPercent = data.bonusPercent;
       await customer.save();
       await recordAuditLog({
         user,
@@ -157,7 +154,6 @@ export async function POST(req: NextRequest) {
         branchId: customer.branchId?.toString(),
         changes: {
           wholesaleEligible: { before: before.wholesaleEligible, after: customer.wholesaleEligible },
-          bonusPercent: { before: before.bonusPercent, after: customer.bonusPercent },
         },
         note: "Customer updated",
         ...meta,
@@ -173,7 +169,7 @@ export async function POST(req: NextRequest) {
       notes: (data.notes ?? "").trim(),
       status: data.status,
       wholesaleEligible: data.wholesaleEligible ?? false,
-      bonusPercent: data.bonusPercent ?? 0,
+      bonusPercent: 0,
       branchId: data.branchId ?? user.branchId,
     });
 

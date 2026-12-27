@@ -248,24 +248,61 @@ export async function GET(req: NextRequest) {
     const countResult = await Product.aggregate([...stockPipeline, { $count: "total" }]);
     const total = countResult[0]?.total ?? 0;
 
-    let valueResult: Array<{ value: number }> = [];
-    if (view === "valuation") {
-      valueResult = await Product.aggregate([
-        ...stockPipeline,
-        { $project: { value: { $multiply: ["$stock", "$costPrice"] } } },
-        { $group: { _id: null, value: { $sum: "$value" } } },
-      ]);
-    }
+    // Totals across every matching product (not just the current page).
+    const totalsResult = await Product.aggregate([
+      ...stockBase,
+      {
+        $project: {
+          purchaseValue: { $multiply: ["$stock", "$unitPrice"] },
+          sellingValue: { $multiply: ["$stock", "$sellingPrice"] },
+          costValue: { $multiply: ["$stock", "$costPrice"] },
+          shopPurchaseValue: { $multiply: ["$shopStock", "$unitPrice"] },
+          shopSellingValue: { $multiply: ["$shopStock", "$sellingPrice"] },
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          totalPurchaseValue: { $sum: "$purchaseValue" },
+          totalSellingValue: { $sum: "$sellingValue" },
+          totalCostValue: { $sum: "$costValue" },
+          shopPurchaseValue: { $sum: "$shopPurchaseValue" },
+          shopSellingValue: { $sum: "$shopSellingValue" },
+          warehousePurchaseValue: {
+            $sum: { $multiply: ["$warehouseStock", "$unitPrice"] },
+          },
+          warehouseSellingValue: {
+            $sum: { $multiply: ["$warehouseStock", "$sellingPrice"] },
+          },
+        },
+      },
+    ]);
+    const totals = totalsResult[0] ?? {};
 
     const sortField = view === "valuation" ? "value" : "stock";
     stockPipeline.push(
-      { $addFields: view === "valuation" ? { value: { $multiply: ["$stock", "$costPrice"] } } : {} },
+      {
+        $addFields: {
+          purchaseValue: { $multiply: ["$stock", "$unitPrice"] },
+          sellingValue: { $multiply: ["$stock", "$sellingPrice"] },
+          value: { $multiply: ["$stock", "$costPrice"] },
+        },
+      },
       { $sort: { [sortField]: 1 } },
       { $skip: skip },
       { $limit: perPage }
     );
 
     const products = await Product.aggregate(stockPipeline);
+    const stockSummary = {
+      totalValue: round2(totals.totalCostValue ?? 0),
+      totalPurchaseValue: round2(totals.totalPurchaseValue ?? 0),
+      totalSellingValue: round2(totals.totalSellingValue ?? 0),
+      shopPurchaseValue: round2(totals.shopPurchaseValue ?? 0),
+      shopSellingValue: round2(totals.shopSellingValue ?? 0),
+      warehousePurchaseValue: round2(totals.warehousePurchaseValue ?? 0),
+      warehouseSellingValue: round2(totals.warehouseSellingValue ?? 0),
+    };
 
     const rows = products.map((p) => ({
       _id: p._id.toString(),
@@ -278,21 +315,25 @@ export async function GET(req: NextRequest) {
       reorderPoint: p.reorderPoint ?? 0,
       costPrice: p.costPrice ?? 0,
       sellingPrice: p.sellingPrice ?? 0,
-      value: round2((p.stock ?? 0) * (p.costPrice ?? 0)),
+      value: round2(p.value ?? (p.stock ?? 0) * (p.costPrice ?? 0)),
+      purchaseValue: round2(p.purchaseValue ?? (p.stock ?? 0) * (p.unitPrice ?? p.costPrice ?? 0)),
+      sellingValue: round2(p.sellingValue ?? (p.stock ?? 0) * (p.sellingPrice ?? 0)),
       retailValue: round2((p.stock ?? 0) * (p.sellingPrice ?? 0)),
+      shopPurchaseValue: round2((p.shopStock ?? 0) * (p.unitPrice ?? p.costPrice ?? 0)),
+      shopSellingValue: round2((p.shopStock ?? 0) * (p.sellingPrice ?? 0)),
     }));
 
     if (searchParams.get("format") === "csv") {
       const header =
         view === "valuation"
-          ? [["Product", "SKU", "Shop", "Warehouse", "Total Stock", "Unit Purchase Price", "Cost Price", "Unit Selling Price", "Stock Value", "Retail Value"]]
-          : [["Product", "SKU", "Shop", "Warehouse", "Total Stock", "Unit Purchase Price", "Reorder Point", "Cost Price", "Unit Selling Price"]];
+          ? [["Product", "SKU", "Shop", "Warehouse", "Total Stock", "Unit Purchase Price", "Cost Price", "Unit Selling Price", "Purchase Value", "Selling Value", "Stock Value", "Retail Value"]]
+          : [["Product", "SKU", "Shop", "Warehouse", "Total Stock", "Unit Purchase Price", "Reorder Point", "Cost Price", "Unit Selling Price", "Purchase Value", "Selling Value"]];
       const csvRows = [...header];
       for (const r of rows) {
         if (view === "valuation")
-          csvRows.push([r.name, r.sku, r.shopStock, r.warehouseStock, r.stock, r.unitPrice, r.costPrice, r.sellingPrice, r.value, r.retailValue]);
+          csvRows.push([r.name, r.sku, r.shopStock, r.warehouseStock, r.stock, r.unitPrice, r.costPrice, r.sellingPrice, r.purchaseValue, r.sellingValue, r.value, r.retailValue]);
         else
-          csvRows.push([r.name, r.sku, r.shopStock, r.warehouseStock, r.stock, r.unitPrice, r.reorderPoint, r.costPrice, r.sellingPrice]);
+          csvRows.push([r.name, r.sku, r.shopStock, r.warehouseStock, r.stock, r.unitPrice, r.reorderPoint, r.costPrice, r.sellingPrice, r.purchaseValue, r.sellingValue]);
       }
       return csvResponse(`inventory-${view}-${new Date().toISOString().slice(0, 10)}.csv`, csvRows);
     }
@@ -304,7 +345,7 @@ export async function GET(req: NextRequest) {
       page,
       perPage,
       totalPages: Math.ceil(total / perPage),
-      summary: view === "valuation" ? { totalValue: round2(valueResult[0]?.value ?? 0) } : undefined,
+      summary: stockSummary,
     });
   } catch (error) {
     console.error("GET /api/reports/inventory error:", error);

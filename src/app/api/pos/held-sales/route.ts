@@ -70,15 +70,40 @@ export async function POST(req: NextRequest) {
       customerName: held.customerId ? (held.customerId as unknown as { name: string }).name : null,
       items: held.items
         .filter((i) => i.itemType !== "direct" && i.productId)
-        .map((i) => ({
-          productId: i.productId!.toString(),
-          name: i.name,
-          sku: i.sku,
-          quantity: i.quantity,
-          unitDiscount: i.discount,
-          barcode: i.barcode ?? "",
-          flavour: i.flavour ?? "",
-        })),
+        .map((i) => {
+          const gross = (i.sellingPrice ?? 0) * i.quantity;
+          const lineType = i.unitDiscountType ?? held.discountType ?? "amount";
+          // Use the stored per-line input when available; old held docs only
+          // have the total line discount, so convert it back for that case.
+          const unitDiscount =
+            typeof i.unitDiscount === "number" && i.unitDiscount > 0
+              ? i.unitDiscount
+              : lineType === "percent"
+                ? gross > 0
+                  ? Math.round(((i.discount / gross) * 100 + Number.EPSILON) * 100) / 100
+                  : 0
+                : i.quantity > 0
+                  ? Math.round((i.discount / i.quantity + Number.EPSILON) * 100) / 100
+                  : 0;
+          return {
+            productId: i.productId!.toString(),
+            name: i.name,
+            sku: i.sku,
+            quantity: i.quantity,
+            sellingPrice: i.sellingPrice,
+            costPrice: i.costPrice,
+            taxRate: (
+              (i.tax || 0) > 0 && (i.subtotal || 0) > 0
+                ? ((i.tax / Math.max(0.01, i.subtotal)) * 100 + Number.EPSILON) * 100
+                : 0
+            ) / 100,
+            pricingMode: i.pricingMode ?? "retail",
+            unitDiscount,
+            unitDiscountType: lineType,
+            barcode: i.barcode ?? "",
+            flavour: i.flavour ?? "",
+          };
+        }),
       // Direct-sale lines are restored as-is (they have no product/stock).
       directItems: held.items
         .filter((i) => i.itemType === "direct")

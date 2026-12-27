@@ -743,7 +743,7 @@ function BonusSettingsForm({ canManage, saving, onSave, settings }: { canManage:
           disabled={!canManage}
           onChange={(v) => setForm({ ...form, bonusRedemptionEnabled: v })}
         />
-        {numberRow("Default earning %", "Used when the customer has no rate of their own", form.customerBonusDefaultPercent, (n) => setForm({ ...form, customerBonusDefaultPercent: n }))}
+        {numberRow("Customer bonus %", "Applies to every customer automatically (only set here)", form.customerBonusDefaultPercent, (n) => setForm({ ...form, customerBonusDefaultPercent: n }))}
         {numberRow("Maximum bill paid with bonus %", "Share of the bill payable using bonus", form.bonusMaxRedeemPercent, (n) => setForm({ ...form, bonusMaxRedeemPercent: n }))}
         {numberRow("Minimum purchase to earn", "0 = every sale qualifies", form.bonusMinPurchaseAmount, (n) => setForm({ ...form, bonusMinPurchaseAmount: n }))}
         {numberRow("Minimum balance to redeem", "0 = any positive balance", form.bonusMinRedeemBalance, (n) => setForm({ ...form, bonusMinRedeemBalance: n }))}

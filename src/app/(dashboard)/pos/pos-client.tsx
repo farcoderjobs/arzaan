@@ -26,6 +26,9 @@ interface PosClientProps {
   bonusMaxRedeemPercent: number;
   /** Minimum bonus balance before the customer may redeem. */
   bonusMinRedeemBalance: number;
+  /** Global customer bonus percentage from Settings (applies to all customers). */
+  customerBonusPercent: number;
+  customerBonusEnabled: boolean;
   /** Whether this cashier may process purchases for a staff member. */
   canEmployeePurchase: boolean;
   employeePurchaseEnabled: boolean;
@@ -95,6 +98,8 @@ interface CartItem {
   pricingMode?: "retail" | "wholesale";
   quantity: number;
   unitDiscount: number;
+  /** Per-line discount type, independent from the sale-level discount type. */
+  unitDiscountType: "amount" | "percent";
   /** Automatic offer percent from the catalog (never editable as a cashier discount). */
   offerPercent?: number;
   offerName?: string;
@@ -197,8 +202,9 @@ function computeTotals(items: CartItem[], saleDiscount: number, discountType: "a
   let lineDiscountTotal = 0;
   const lines = items.map((item) => {
     const gross = round2(item.unitPrice * item.quantity);
+    const lineDiscountType = item.unitDiscountType ?? "amount";
     const manualDiscount =
-      discountType === "percent"
+      lineDiscountType === "percent"
         ? round2((gross * Math.min(item.unitDiscount, MAX_DISCOUNT_PERCENT)) / 100)
         : round2(Math.min(item.unitDiscount, gross));
     // Active offer percentage resolved by the products API and added on top of
@@ -235,6 +241,47 @@ function priceFor(p: PosProduct, mode: "retail" | "wholesale"): number {
   return mode === "wholesale" ? wholesalePriceOf(p) : p.sellingPrice;
 }
 
+/** Quantity box that accepts direct keyboard entry (commits on blur / Enter). */
+function QuantityInput({ value, max, onCommit }: { value: number; max: number; onCommit: (n: number) => void }) {
+  const [text, setText] = useState(String(value));
+  const [prev, setPrev] = useState(value);
+  if (prev !== value) {
+    setPrev(value);
+    setText(String(value));
+  }
+  const commit = () => {
+    const parsed = Math.floor(Number(text));
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      setText(String(value));
+      return;
+    }
+    const next = Math.min(parsed, Math.max(1, max));
+    setText(String(next));
+    onCommit(next);
+  };
+  return (
+    <input
+      type="number"
+      min={1}
+      max={Math.max(1, max)}
+      step="1"
+      value={text}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commit();
+          (e.target as HTMLInputElement).blur();
+        }
+      }}
+      aria-label="Quantity"
+      data-testid="cart-qty"
+      className="w-12 border-0 bg-transparent text-center text-sm font-semibold text-slate-900 focus:outline-none"
+    />
+  );
+}
+
 export function PosClient({
   canViewSales,
   canDiscount,
@@ -243,6 +290,8 @@ export function PosClient({
   bonusRedemptionEnabled,
   bonusMaxRedeemPercent,
   bonusMinRedeemBalance,
+  customerBonusPercent,
+  customerBonusEnabled,
   canEmployeePurchase,
   employeePurchaseEnabled,
   employeeBenefitMode,
@@ -270,23 +319,20 @@ export function PosClient({
   // Pricing tier — server re-authorises and re-prices every sale.
   const [pricingMode, setPricingMode] = useState<"retail" | "wholesale">("retail");
 
-  // Refund / exchange
-  const [refundOpen, setRefundOpen] = useState(false);
-  const [refundInvoice, setRefundInvoice] = useState("");
-  const [refundLookupLoading, setRefundLookupLoading] = useState(false);
-  const [refundError, setRefundError] = useState("");
-  const [refundSale, setRefundSale] = useState<RefundSale | null>(null);
-  const [refundScan, setRefundScan] = useState("");
-  const [refundScanNote, setRefundScanNote] = useState("");
-  const [refundLines, setRefundLines] = useState<Record<string, { quantity: string; restock: boolean }>>({});
-  const [refundMode, setRefundMode] = useState<"refund" | "exchange">("refund");
-  const [refundMethod, setRefundMethod] = useState<"cash" | "card" | "transfer" | "credit">("cash");
-  const [refundPayMethod, setRefundPayMethod] = useState<"cash" | "card" | "transfer">("cash");
-  // Refund reason is prefilled with the most common case; "other" asks for text.
-  const [refundReasonChoice, setRefundReasonChoice] = useState(REFUND_REASONS[0].value);
-  const [refundCustomReason, setRefundCustomReason] = useState("");
-  const [refundNote, setRefundNote] = useState("");
-  const [refundSubmitting, setRefundSubmitting] = useState(false);
+  // Direct product return (no invoice required; stock restocks automatically)
+  const [returnOpen, setReturnOpen] = useState(false);
+  const [returnSearch, setReturnSearch] = useState("");
+  const [returnResults, setReturnResults] = useState<PosProduct[]>([]);
+  const [returnSearchLoading, setReturnSearchLoading] = useState(false);
+  const [returnLines, setReturnLines] = useState<
+    Array<{ productId: string; name: string; sku: string; barcode?: string; quantity: string; unitPrice: string }>
+  >([]);
+  const [returnMethod, setReturnMethod] = useState<"cash" | "card" | "transfer">("cash");
+  const [returnReasonChoice, setReturnReasonChoice] = useState(REFUND_REASONS[0].value);
+  const [returnCustomReason, setReturnCustomReason] = useState("");
+  const [returnNote, setReturnNote] = useState("");
+  const [returnError, setReturnError] = useState("");
+  const [returnSubmitting, setReturnSubmitting] = useState(false);
 
   // Direct sale (market purchase resold without inventory)
   const [directOpen, setDirectOpen] = useState(false);
@@ -381,6 +427,10 @@ export function PosClient({
   const [customerModalOpen, setCustomerModalOpen] = useState(false);
   const [customerSearch, setCustomerSearch] = useState("");
   const [customerResults, setCustomerResults] = useState<PosCustomer[]>([]);
+  const [newCustomerOpen, setNewCustomerOpen] = useState(false);
+  const [newCustomerName, setNewCustomerName] = useState("");
+  const [newCustomerPhone, setNewCustomerPhone] = useState("");
+  const [newCustomerSaving, setNewCustomerSaving] = useState(false);
   const customerSearchRef = useRef<HTMLInputElement>(null);
 
   // Payment
@@ -595,6 +645,7 @@ export function PosClient({
         unitPrice: price,
         quantity,
         unitDiscount: 0,
+        unitDiscountType: "amount",
         taxRate: tax,
         maxStock: 999999,
         itemType: "direct",
@@ -667,6 +718,7 @@ export function PosClient({
           pricingMode,
           quantity: qty,
           unitDiscount: 0,
+          unitDiscountType: "amount",
           offerPercent: product.offerDiscountPercent ?? 0,
           offerName: product.offerName ?? "",
           taxRate: product.taxRate ?? 0,
@@ -709,6 +761,24 @@ export function PosClient({
     setCart((prev) => prev.map((i) => (i.lineKey === lineKey ? { ...i, unitDiscount: Math.max(0, num) } : i)));
   };
 
+  const setItemDiscountType = (lineKey: string, type: "amount" | "percent") => {
+    setCart((prev) => prev.map((i) => (i.lineKey === lineKey ? { ...i, unitDiscountType: type } : i)));
+  };
+
+  /** Direct keyboard quantity entry (clamped to available stock). */
+  const setLineQuantity = (lineKey: string, value: number) => {
+    setCart((prev) => {
+      const line = prev.find((i) => i.lineKey === lineKey);
+      if (!line) return prev;
+      const others = prev
+        .filter((i) => i.lineKey !== lineKey && i.itemType !== "direct" && i.productId === line.productId)
+        .reduce((sum, i) => sum + i.quantity, 0);
+      const maxForLine = line.itemType === "direct" ? 999999 : Math.max(0, line.maxStock - others);
+      const qty = Math.min(Math.max(Math.floor(value), 1), Math.max(1, maxForLine));
+      return prev.map((i) => (i.lineKey === lineKey ? { ...i, quantity: qty } : i));
+    });
+  };
+
   const removeItem = (lineKey: string) => setCart((prev) => prev.filter((i) => i.lineKey !== lineKey));
   const clearCart = () => {
     setCart([]);
@@ -738,12 +808,30 @@ export function PosClient({
           setSearch("");
           return;
         }
-        // A scanner code that matches nothing must say so clearly instead of
-        // silently doing a text search for a barcode.
-        warning("Product not found", `No product is registered with barcode ${term}`);
-        return;
       }
-      // No exact barcode hit — fall through to grid search (already live)
+      // No exact barcode/SKU match: search by product name so typing a name and
+      // pressing Enter works (adds a single exact match or leaves the results).
+      const nameRes = await fetch(`/api/pos/products?search=${encodeURIComponent(term)}&perPage=20`);
+      if (nameRes.ok) {
+        const body = await nameRes.json();
+        const matches = (body.products ?? []) as PosProduct[];
+        if (matches.length === 1) {
+          addToCart(matches[0], 1);
+          setSearch("");
+          return;
+        }
+        const exact = matches.find((p) => p.name.toLowerCase() === term.toLowerCase());
+        if (exact) {
+          addToCart(exact, 1);
+          setSearch("");
+          return;
+        }
+        if (matches.length > 1) {
+          warning("Choose a product", `Found ${matches.length} products matching "${term}" — click one in the grid`);
+          return;
+        }
+      }
+      warning("Product not found", `No product matches "${term}"`);
     } catch {
       // The local server is unreachable: the grid search already knows what it
       // has, so there is nothing else to try — the sale itself will report it.
@@ -841,7 +929,41 @@ export function PosClient({
       );
     }
     setCustomer(next);
+    setNewCustomerOpen(false);
     setCustomerModalOpen(false);
+  };
+
+  /** Quick-add a customer from the POS picker (name + optional phone). */
+  const createPosCustomer = async () => {
+    const name = newCustomerName.trim();
+    if (!name) {
+      warning("Name required", "Enter the customer name");
+      return;
+    }
+    setNewCustomerSaving(true);
+    try {
+      const res = await fetch("/api/pos/customers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, phone: newCustomerPhone.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        error("Customer not added", apiErrorMessage(data, "Could not add the customer"));
+        return;
+      }
+      const created = data.data.customer as PosCustomer;
+      success("Customer added", created.name);
+      setNewCustomerName("");
+      setNewCustomerPhone("");
+      setCustomerSearch("");
+      setCustomerResults((prev) => [created, ...prev.filter((c) => c._id !== created._id)]);
+      selectCustomer(created);
+    } catch {
+      error("Customer not added", "Could not reach the local server");
+    } finally {
+      setNewCustomerSaving(false);
+    }
   };
 
   // ---------- Payments ----------
@@ -999,6 +1121,7 @@ export function PosClient({
             productId: i.productId,
             quantity: i.quantity,
             unitDiscount: canDiscount ? i.unitDiscount : 0,
+            unitDiscountType: canDiscount ? i.unitDiscountType : "amount",
             pricingMode: i.pricingMode ?? "retail",
             barcode: i.barcode ?? "",
             flavour: i.flavour ?? "",
@@ -1013,7 +1136,7 @@ export function PosClient({
           discount: canDiscount ? Number(saleDiscount) || 0 : 0,
           discountType,
           pricingMode,
-          grantBonus: employeeMode ? false : giveBonus,
+          grantBonus: employeeMode ? false : giveBonus && customerBonusEnabled && customerBonusPercent > 0,
           // Zero tenders are omitted: an employee purchase may go fully on account.
           payments:
             status === "completed"
@@ -1082,6 +1205,7 @@ export function PosClient({
         success("Sale held", `Reference ${data.data.invoiceNumber}`);
         setHeldModalOpen(false);
         clearCart();
+        void loadHeld();
       }
     } catch {
       // The local server is the shop's database: if it does not answer, nothing
@@ -1130,13 +1254,20 @@ export function PosClient({
       const c = data.data.cart;
       const heldItems = c.items as Array<{
         productId: string;
+        name?: string;
+        sku?: string;
         quantity: number;
-        unitDiscount: number;
+        sellingPrice?: number;
+        taxRate?: number;
+        pricingMode?: "retail" | "wholesale";
+        unitDiscount?: number;
+        unitDiscountType?: "amount" | "percent";
         barcode?: string;
         flavour?: string;
       }>;
 
-      // Re-price from the catalog so the resumed cart shows accurate numbers.
+      // Best-effort live stock refresh; cart values come from the held snapshot
+      // so every held item always returns even if it is outside the first page.
       const catalogRes = await fetch("/api/pos/products?perPage=100");
       const map = catalogRes.ok
         ? new Map<string, PosProduct>(
@@ -1148,21 +1279,32 @@ export function PosClient({
         c.pricingMode === "wholesale" && canWholesale ? "wholesale" : "retail";
       const restored: CartItem[] = heldItems.map((i) => {
         const p = map.get(i.productId);
+        const lineMode: "retail" | "wholesale" =
+          i.pricingMode === "wholesale" && canWholesale ? "wholesale" : "retail";
+        const unitPrice =
+          lineMode === "wholesale"
+            ? p
+              ? wholesalePriceOf(p)
+              : (i.sellingPrice ?? 0)
+            : i.sellingPrice ?? (p ? p.sellingPrice : 0);
         return {
           lineKey: saleLineKey(i.productId, i.barcode),
           productId: i.productId,
           barcode: i.barcode ?? "",
           flavour: i.flavour ?? "",
-          name: p?.name ?? "Product",
-          sku: p?.sku ?? "",
-          unitPrice: p ? priceFor(p, restoredMode) : 0,
-          retailPrice: p?.sellingPrice,
+          name: i.name || p?.name || "Product",
+          sku: i.sku || p?.sku || "",
+          unitPrice,
+          retailPrice: p?.sellingPrice ?? i.sellingPrice,
           wholesalePrice: p ? wholesalePriceOf(p) : 0,
-          pricingMode: restoredMode,
+          pricingMode: lineMode,
           quantity: i.quantity,
           unitDiscount: canDiscount ? (i.unitDiscount ?? 0) : 0,
-          taxRate: p?.taxRate ?? 0,
-          maxStock: p?.currentStock ?? 999999,
+          unitDiscountType: (i.unitDiscountType as "amount" | "percent") ?? (c.discountType as "amount" | "percent") ?? "amount",
+          taxRate: i.taxRate ?? p?.taxRate ?? 0,
+          maxStock: Math.max(p?.currentStock ?? 0, i.quantity, 1),
+          offerPercent: 0,
+          offerName: "",
         };
       });
 
@@ -1184,6 +1326,7 @@ export function PosClient({
           unitPrice: d.unitPrice,
           quantity: d.quantity,
           unitDiscount: 0,
+          unitDiscountType: "amount",
           taxRate: d.taxRate,
           maxStock: 999999,
           itemType: "direct",
@@ -1205,211 +1348,135 @@ export function PosClient({
     }
   };
 
-  // ---------- Refund / exchange ----------
-  const refundSelection = useMemo(() => {
-    if (!refundSale) return { items: [] as Array<{ lineId: string; quantity: number; restock: boolean }>, total: 0 };
-    const items: Array<{ lineId: string; quantity: number; restock: boolean }> = [];
-    let total = 0;
-    for (const line of refundSale.items) {
-      const entry = refundLines[line.lineId];
-      const qty = Math.floor(Number(entry?.quantity ?? 0));
-      if (!Number.isFinite(qty) || qty <= 0) continue;
-      const safe = Math.min(qty, line.returnableQuantity);
-      if (safe <= 0) continue;
-      items.push({ lineId: line.lineId, quantity: safe, restock: line.itemType === "inventory" && entry.restock !== false });
-      // Refund what was actually paid per unit — the wholesale price, line and
-      // sale discounts and any employee benefit are already deducted by the
-      // server for this specific product.
-      const unitRefund =
-        typeof line.unitRefund === "number"
-          ? line.unitRefund
-          : line.quantity > 0
-            ? line.subtotal / line.quantity
-            : 0;
-      total += unitRefund * safe;
-    }
-    return { items, total: Math.round((total + Number.EPSILON) * 100) / 100 };
-  }, [refundSale, refundLines]);
+  // ---------- Direct product return (no invoice needed) ----------
+  const returnTotal = useMemo(() => {
+    const total = returnLines.reduce((sum, line) => {
+      const qty = Math.max(0, Math.floor(Number(line.quantity) || 0));
+      const price = Math.max(0, Number(line.unitPrice) || 0);
+      return sum + qty * price;
+    }, 0);
+    return Math.round((total + Number.EPSILON) * 100) / 100;
+  }, [returnLines]);
 
-  const refundReplacementTotal = refundMode === "exchange" ? totals.total : 0;
-  const refundNet = Math.round((refundReplacementTotal - refundSelection.total + Number.EPSILON) * 100) / 100;
-
-  function openRefund() {
-    setRefundInvoice("");
-    setRefundScan("");
-    setRefundScanNote("");
-    setRefundError("");
-    setRefundSale(null);
-    setRefundLines({});
-    setRefundMode("refund");
-    setRefundMethod("cash");
-    setRefundPayMethod("cash");
-    setRefundReasonChoice(REFUND_REASONS[0].value);
-    setRefundCustomReason("");
-    setRefundNote("");
-    setRefundOpen(true);
-  }
-
-  const lookupRefundSale = async () => {
-    const invoice = refundInvoice.trim();
-    if (!invoice) {
-      setRefundError("Enter the original receipt/invoice number");
-      return;
-    }
-    setRefundLookupLoading(true);
-    setRefundError("");
-    try {
-      const res = await fetch(`/api/pos/sales-lookup?invoice=${encodeURIComponent(invoice)}`);
-      const data = await res.json();
-      if (!res.ok) {
-        setRefundSale(null);
-        setRefundError(apiErrorMessage(data, "Sale not found"));
-        return;
-      }
-      setRefundSale(data.sale);
-      setRefundLines(
-        Object.fromEntries(
-          (data.sale.items as ReturnableLine[]).map((line) => [line.lineId, { quantity: "", restock: true }])
-        )
-      );
-    } catch {
-      setRefundError("Could not look up the sale");
-    } finally {
-      setRefundLookupLoading(false);
-    }
+  const openReturn = () => {
+    setReturnSearch("");
+    setReturnResults([]);
+    setReturnLines([]);
+    setReturnMethod("cash");
+    setReturnReasonChoice(REFUND_REASONS[0].value);
+    setReturnCustomReason("");
+    setReturnNote("");
+    setReturnError("");
+    setReturnOpen(true);
   };
 
-  /**
-   * Refund by scanning the product instead of typing a receipt number. The
-   * server opens the newest sale that still has a returnable unit and the POS
-   * only fills in that line — prices stay the ones the customer paid.
-   */
-  const scanRefundProduct = async () => {
-    const term = refundScan.trim();
-    if (!term) {
-      setRefundError("Scan a product barcode first");
-      return;
-    }
-    setRefundLookupLoading(true);
-    setRefundError("");
-    setRefundScanNote("");
-    try {
-      const res = await fetch(`/api/pos/sales-lookup?barcode=${encodeURIComponent(term)}`);
-      const data = await res.json();
-      if (!res.ok) {
-        setRefundSale(null);
-        setRefundError(apiErrorMessage(data, "No returnable sale found for that barcode"));
-        return;
+  useEffect(() => {
+    if (!returnOpen) return;
+    const timer = setTimeout(async () => {
+      setReturnSearchLoading(true);
+      try {
+        const res = await fetch(`/api/pos/products?search=${encodeURIComponent(returnSearch.trim())}&perPage=12`);
+        const data = res.ok ? await res.json() : null;
+        setReturnResults((data?.products ?? []) as PosProduct[]);
+      } catch {
+        setReturnResults([]);
+      } finally {
+        setReturnSearchLoading(false);
       }
-      const lines = data.sale.items as ReturnableLine[];
-      const next: Record<string, { quantity: string; restock: boolean }> = Object.fromEntries(
-        lines.map((line) => [line.lineId, { quantity: "", restock: true }])
-      );
-      const matched = lines.find((line) => line.lineId === data.matchedLineId);
-      if (matched) {
-        next[matched.lineId] = {
-          quantity: String(Math.min(1, matched.returnableQuantity)),
-          restock: true,
-        };
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [returnSearch, returnOpen]);
+
+  const addReturnProduct = (p: PosProduct) => {
+    setReturnLines((prev) => {
+      const existing = prev.find((line) => line.productId === p._id);
+      if (existing) {
+        return prev.map((line) =>
+          line.productId === p._id
+            ? { ...line, quantity: String(Math.max(1, (Number(line.quantity) || 0) + 1)) }
+            : line
+        );
       }
-      setRefundSale(data.sale);
-      setRefundLines(next);
-      setRefundScan("");
-      setRefundScanNote(
-        matched
-          ? `${data.matchedProductName ?? matched.name} added from ${data.sale.invoiceNumber} — refund ${money(matched.unitRefund ?? matched.sellingPrice)} per unit`
-          : ""
-      );
-    } catch {
-      setRefundError("Could not look up the sale");
-    } finally {
-      setRefundLookupLoading(false);
-    }
+      return [
+        ...prev,
+        {
+          productId: p._id,
+          name: p.name,
+          sku: p.sku,
+          barcode: p.barcode,
+          quantity: "1",
+          unitPrice: String(p.sellingPrice ?? 0),
+        },
+      ];
+    });
+    setReturnError("");
   };
 
-  const submitRefundExchange = async () => {
-    if (!refundSale) {
-      setRefundError("Look up the original sale first");
+  const updateReturnLine = (productId: string, patch: Partial<{ quantity: string; unitPrice: string }>) => {
+    setReturnLines((prev) => prev.map((line) => (line.productId === productId ? { ...line, ...patch } : line)));
+  };
+
+  const removeReturnLine = (productId: string) => {
+    setReturnLines((prev) => prev.filter((line) => line.productId !== productId));
+  };
+
+
+
+  const submitDirectReturn = async () => {
+    if (returnLines.length === 0) {
+      setReturnError("Select at least one product to return");
       return;
     }
-    if (refundSelection.items.length === 0) {
-      setRefundError("Select at least one item and quantity to return");
-      return;
+    const items: Array<{ productId: string; quantity: number; unitPrice: number }> = [];
+    for (const line of returnLines) {
+      const quantity = Math.floor(Number(line.quantity));
+      const unitPrice = Number(line.unitPrice);
+      if (!Number.isFinite(quantity) || quantity < 1) {
+        setReturnError(`Enter a valid return quantity for ${line.name}`);
+        return;
+      }
+      if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+        setReturnError(`Enter a valid refund price for ${line.name}`);
+        return;
+      }
+      items.push({ productId: line.productId, quantity, unitPrice });
     }
-    // The reason is picked from the shared list (prefilled with the default).
     const reason =
-      refundReasonChoice === OTHER_REASON
-        ? refundCustomReason.trim()
-        : REFUND_REASONS.find((r) => r.value === refundReasonChoice)?.label ?? refundReasonChoice;
+      returnReasonChoice === OTHER_REASON
+        ? returnCustomReason.trim()
+        : REFUND_REASONS.find((r) => r.value === returnReasonChoice)?.label ?? returnReasonChoice;
     if (!reason) {
-      setRefundError("A reason is required for every refund");
+      setReturnError("A reason is required for every return");
       return;
     }
-    if (refundMode === "exchange" && cart.length === 0) {
-      setRefundError("Add the replacement items to the cart first, then complete the exchange");
-      return;
-    }
-    setRefundSubmitting(true);
-    setRefundError("");
+    setReturnSubmitting(true);
+    setReturnError("");
     try {
-      const res = await fetch("/api/pos/exchanges", {
+      const res = await fetch("/api/pos/returns", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           clientTransactionId: newClientTransactionId(),
-          saleId: refundSale._id,
-          items: refundSelection.items,
-          refundMethod,
+          items,
+          refundMethod: returnMethod,
           reason,
-          note: refundNote.trim(),
-          replacement:
-            refundMode === "exchange"
-              ? {
-                  items: inventoryLines.map((i) => ({
-                    productId: i.productId,
-                    quantity: i.quantity,
-                    unitDiscount: canDiscount ? i.unitDiscount : 0,
-                    pricingMode: i.pricingMode ?? "retail",
-                    barcode: i.barcode ?? "",
-                    flavour: i.flavour ?? "",
-                  })),
-                  directItems: directLines.map((i) => ({
-                    description: i.name,
-                    quantity: i.quantity,
-                    unitPrice: i.unitPrice,
-                    unitCost: i.unitCost ?? 0,
-                    taxRate: i.taxRate,
-                  })),
-                  discount: canDiscount ? Number(saleDiscount) || 0 : 0,
-                  discountType,
-                  pricingMode,
-                }
-              : null,
-          payments:
-            refundMode === "exchange" && refundNet > 0
-              ? [{ method: refundPayMethod, amount: refundNet, reference: "exchange difference" }]
-              : [],
+          note: returnNote.trim(),
         }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setRefundError(apiErrorMessage(data, "Refund failed"));
+        setReturnError(apiErrorMessage(data, "Return failed"));
         return;
       }
       const result = data.data;
-      success(
-        refundMode === "exchange" ? "Exchange completed" : "Refund processed",
-        `${result.returnNumber} — refund ${money(result.refundAmount)}${
-          result.replacementTotal > 0 ? `, replacement ${money(result.replacementTotal)}` : ""
-        }${result.netAmount > 0 ? `, collected ${money(result.netAmount)}` : result.netAmount < 0 ? `, paid out ${money(-result.netAmount)}` : ""}`
-      );
-      setRefundOpen(false);
-      if (refundMode === "exchange") clearCart();
+      success("Return processed", `${result.returnNumber} — ${money(result.total)}`);
+      setReturnOpen(false);
+      setReturnLines([]);
       await loadCatalog();
     } catch {
-      setRefundError("Failed to process the refund");
+      setReturnError("Failed to process the return");
     } finally {
-      setRefundSubmitting(false);
+      setReturnSubmitting(false);
     }
   };
 
@@ -1504,8 +1571,8 @@ export function PosClient({
           Wholesale
         </label>
         {canRefund && (
-          <Button variant="secondary" onClick={openRefund} className="shrink-0" data-testid="open-refund">
-            Refund / Exchange
+          <Button variant="secondary" onClick={openReturn} className="shrink-0" data-testid="open-return">
+            Return Product
           </Button>
         )}
         <Button variant="secondary" onClick={() => { setDirectError(""); setDirectOpen(true); }} className="shrink-0">
@@ -1561,13 +1628,17 @@ export function PosClient({
                   onClick={() => addToCart(p)}
                   disabled={p.currentStock <= 0 || (pricingMode === "wholesale" && wholesalePriceOf(p) <= 0)}
                   className={cn(
-                    "flex h-24 flex-col justify-between rounded-xl border border-slate-200 bg-white p-3 text-start shadow-sm transition hover:border-blue-400 hover:shadow-md active:scale-[0.99] sm:h-28",
+                    "flex h-28 cursor-pointer flex-col justify-between rounded-xl border border-slate-200 bg-white p-3 text-start shadow-sm transition hover:border-blue-400 hover:shadow-md active:scale-[0.99] sm:h-32",
                     (p.currentStock <= 0 || (pricingMode === "wholesale" && wholesalePriceOf(p) <= 0)) && "opacity-50"
                   )}
                 >
                   <div className="min-w-0">
                     <p className="truncate text-sm font-medium text-slate-900">{p.name}</p>
-                    <p className="truncate text-xs text-slate-400">{p.sku}</p>
+                    <p className="truncate text-xs text-slate-500">
+                      {p.barcodeLabel ? `${p.barcodeLabel}: ` : "Barcode: "}
+                      {p.barcode || p.barcodes?.[0]?.code || "—"}
+                    </p>
+                    <p className="truncate text-[10px] text-slate-400">{p.sku}</p>
                   </div>
                   <div className="flex w-full items-end justify-between gap-1">
                     <span className="truncate text-sm font-semibold text-blue-700">
@@ -1696,33 +1767,32 @@ export function PosClient({
             </button>
           )}
 
-          {/* Bonus: admin sets the percentage, the cashier decides whether it is
-              given on this purchase. It can never be granted twice for one sale. */}
+          {/* Bonus percentage is configured once in Settings and applies to all customers. */}
           {!employeeMode && (
           <label
             className={cn(
               "flex items-center justify-between gap-2 border-b border-slate-100 px-4 py-2 text-xs",
-              customer && (customer.bonusPercent ?? 0) > 0 ? "text-slate-600" : "text-slate-400"
+              customer && customerBonusEnabled && customerBonusPercent > 0 ? "text-slate-600" : "text-slate-400"
             )}
           >
             <span>
               Give bonus{" "}
-              {customer && (customer.bonusPercent ?? 0) > 0 ? (
-                <span className="font-semibold text-green-700">{customer.bonusPercent}%</span>
+              {customer && customerBonusEnabled && customerBonusPercent > 0 ? (
+                <span className="font-semibold text-green-700">{customerBonusPercent}%</span>
               ) : null}
               <span className="block text-[10px] text-slate-400">
                 {!customer
                   ? "Select the customer to give their bonus"
-                  : (customer.bonusPercent ?? 0) <= 0
-                    ? "No bonus percentage set for this customer"
-                    : "Credited once per purchase"}
+                  : !customerBonusEnabled || customerBonusPercent <= 0
+                    ? "Customer bonus is off in Settings"
+                    : "All customers get this % · credited once per purchase"}
               </span>
             </span>
             <input
               type="checkbox"
               data-testid="give-bonus"
-              checked={giveBonus && Boolean(customer) && (customer?.bonusPercent ?? 0) > 0}
-              disabled={!customer || (customer.bonusPercent ?? 0) <= 0}
+              checked={giveBonus && Boolean(customer) && customerBonusEnabled && customerBonusPercent > 0}
+              disabled={!customer || !customerBonusEnabled || customerBonusPercent <= 0}
               onChange={(e) => setGiveBonus(e.target.checked)}
               className="h-4 w-4 rounded border-slate-300 text-green-600 focus:ring-green-500/40 disabled:cursor-not-allowed"
             />
@@ -1813,12 +1883,16 @@ export function PosClient({
                         <X className="h-4 w-4" />
                       </button>
                     </div>
-                    <div className="mt-1.5 flex items-center gap-2">
+                    <div className="mt-1.5 flex flex-wrap items-center gap-2">
                       <div className="flex items-center rounded-lg border border-slate-200">
                         <button onClick={() => updateQuantity(line.lineKey, -1)} className="px-2 py-1 text-slate-500 hover:bg-slate-50" aria-label="Decrease">
                           <Minus className="h-3.5 w-3.5" />
                         </button>
-                        <span className="min-w-[2rem] text-center text-sm font-semibold">{line.quantity}</span>
+                        <QuantityInput
+                          value={line.quantity}
+                          max={line.itemType === "direct" ? 999999 : line.maxStock}
+                          onCommit={(qty) => setLineQuantity(line.lineKey, qty)}
+                        />
                         <button onClick={() => updateQuantity(line.lineKey, +1)} className="px-2 py-1 text-slate-500 hover:bg-slate-50 disabled:opacity-40" disabled={!canIncreaseLine(line)} aria-label="Increase">
                           <Plus className="h-3.5 w-3.5" />
                         </button>
@@ -1835,7 +1909,15 @@ export function PosClient({
                             placeholder="0"
                             className="w-16 rounded border border-slate-200 px-1.5 py-1 text-right text-xs focus:border-blue-500 focus:outline-none"
                           />
-                          <span className="w-3 text-slate-500">{discountType === "percent" ? "%" : currencySymbol()}</span>
+                          <select
+                            value={line.unitDiscountType}
+                            onChange={(e) => setItemDiscountType(line.lineKey, e.target.value as "amount" | "percent")}
+                            aria-label={`Discount type for ${line.name}`}
+                            className="rounded border border-slate-200 px-1 py-1 text-xs focus:border-blue-500 focus:outline-none"
+                          >
+                            <option value="amount">{currencySymbol()}</option>
+                            <option value="percent">%</option>
+                          </select>
                         </div>
                       )}
                       <span className="ml-auto text-sm font-semibold text-slate-900">{money(line.lineTotal)}</span>
@@ -2059,252 +2141,166 @@ export function PosClient({
         </div>
       </Modal>
 
-      {/* Refund / exchange from the original receipt */}
+      {/* Direct product return — no invoice needed, restock is automatic */}
       <Modal
-        open={refundOpen}
-        onClose={() => setRefundOpen(false)}
-        title="Refund / Exchange"
-        description="Look up the original receipt, choose the items to return, then settle the net difference."
+        open={returnOpen}
+        onClose={() => setReturnOpen(false)}
+        title="Return Product"
+        description="Select the product the customer is returning. It goes back into inventory automatically and sales are reduced."
         size="lg"
-        closeOnOverlayClick={!refundSubmitting}
+        closeOnOverlayClick={!returnSubmitting}
         footer={[
-          <Button key="cancel" variant="secondary" onClick={() => setRefundOpen(false)} disabled={refundSubmitting}>Cancel</Button>,
-          <Button key="submit" loading={refundSubmitting} onClick={submitRefundExchange} disabled={!refundSale} data-testid="refund-submit">
-            {refundMode === "exchange" ? "Complete exchange" : "Process refund"}
+          <Button key="cancel" variant="secondary" onClick={() => setReturnOpen(false)} disabled={returnSubmitting}>Cancel</Button>,
+          <Button key="submit" loading={returnSubmitting} onClick={() => void submitDirectReturn()} disabled={returnLines.length === 0} data-testid="return-submit">
+            Process Return — {money(returnTotal)}
           </Button>,
         ]}
       >
         <div className="space-y-4">
-          <div className="flex flex-wrap items-end gap-2">
-            <div className="min-w-[200px] flex-1">
-              <FormField
-                label="Scan a product barcode"
-                hint="Opens the newest returnable sale for that product; the item is added back with the price actually paid"
-              >
-                <div className="relative">
-                  <Search className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                  <input
-                    data-testid="refund-barcode"
-                    value={refundScan}
-                    onChange={(e) => setRefundScan(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void scanRefundProduct();
-                      }
-                    }}
-                    placeholder="Scan barcode or type SKU"
-                    className="w-full rounded-lg border border-slate-300 py-2 pe-3 ps-9 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-                  />
-                </div>
-              </FormField>
+          <FormField label="Search product by name, SKU or barcode" hint="Scan a barcode or type the product name">
+            <div className="relative">
+              <Search className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                data-testid="return-search"
+                value={returnSearch}
+                onChange={(e) => setReturnSearch(e.target.value)}
+                placeholder="Search or scan product..."
+                className="w-full rounded-lg border border-slate-300 py-2 pe-3 ps-9 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                autoFocus
+              />
             </div>
-            <Button variant="secondary" loading={refundLookupLoading} onClick={scanRefundProduct} data-testid="refund-scan">
-              Add scanned item
-            </Button>
-          </div>
-          {refundScanNote && (
-            <p className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{refundScanNote}</p>
-          )}
-          <div className="flex flex-wrap items-end gap-2">
-            <div className="min-w-[200px] flex-1">
-              <FormField label="Original receipt / invoice number" required>
-                <Input
-                  data-testid="refund-invoice"
-                  value={refundInvoice}
-                  onChange={(e) => setRefundInvoice(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === "Enter") void lookupRefundSale(); }}
-                  placeholder="INV-..."
-                  autoFocus
-                />
-              </FormField>
-            </div>
-            <Button variant="secondary" loading={refundLookupLoading} onClick={lookupRefundSale} data-testid="refund-lookup">Find sale</Button>
+          </FormField>
+
+          <div className="max-h-40 overflow-auto rounded-lg border border-slate-200">
+            {returnSearchLoading ? (
+              <p className="px-3 py-2 text-xs text-slate-400">Searching…</p>
+            ) : returnResults.length === 0 ? (
+              <p className="px-3 py-2 text-xs text-slate-400">No products found</p>
+            ) : (
+              <ul className="divide-y divide-slate-100">
+                {returnResults.map((p) => (
+                  <li key={p._id}>
+                    <button
+                      type="button"
+                      onClick={() => addReturnProduct(p)}
+                      className="flex w-full items-center justify-between px-3 py-2 text-left text-sm hover:bg-slate-50"
+                    >
+                      <span>
+                        <span className="block font-medium text-slate-900">{p.name}</span>
+                        <span className="block text-xs text-slate-400">
+                          {p.sku}{p.barcode ? ` · ${p.barcode}` : ""}{p.barcodeLabel ? ` · ${p.barcodeLabel}` : ""}
+                        </span>
+                      </span>
+                      <span className="text-xs font-medium text-emerald-700">Add · {money(p.sellingPrice)}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
 
-          {refundError && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{refundError}</p>}
-
-          {refundSale && (
-            <>
-              <div className="rounded-xl bg-slate-50 p-3 text-sm">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="font-mono font-semibold text-slate-900">{refundSale.invoiceNumber}</p>
-                  <p className="text-xs text-slate-500">
-                    {new Date(refundSale.createdAt).toLocaleString()} · {refundSale.customerName ?? "Walk-in"} · {
-                      refundSale.pricingMode === "wholesale" ? "Wholesale" : "Retail"
-                    }
-                  </p>
-                </div>
-                <p className="mt-1 text-xs text-slate-500">
-                  Total {money(refundSale.total)} · Refund credit earned {money(refundSale.bonusEarned)} · Bonus used {money(refundSale.bonusRedeemed)}
-                </p>
-              </div>
-
-              <div className="max-h-64 overflow-auto rounded-xl border border-slate-200">
-                <table className="w-full text-sm">
-                  <thead className="bg-slate-50 text-xs uppercase text-slate-500">
-                    <tr>
-                      <th className="px-3 py-2 text-left">Item</th>
-                      <th className="px-3 py-2 text-right">Sold</th>
-                      <th className="px-3 py-2 text-right">Returned</th>
-                      <th className="px-3 py-2 text-right">Return qty</th>
-                      <th className="px-3 py-2 text-center">Restock</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {refundSale.items.map((line) => (
-                      <tr key={line.lineId}>
+          {returnLines.length > 0 && (
+            <div className="overflow-x-auto rounded-xl border border-slate-200">
+              <table className="w-full min-w-[520px] text-sm">
+                <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+                  <tr>
+                    <th className="px-3 py-2 text-left">Product</th>
+                    <th className="px-3 py-2 text-right">Return qty</th>
+                    <th className="px-3 py-2 text-right">Refund / unit</th>
+                    <th className="px-3 py-2 text-right">Line total</th>
+                    <th className="px-3 py-2" />
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {returnLines.map((line) => {
+                    const lineQty = Math.max(0, Math.floor(Number(line.quantity) || 0));
+                    const linePrice = Math.max(0, Number(line.unitPrice) || 0);
+                    return (
+                      <tr key={line.productId}>
                         <td className="px-3 py-2">
-                          <p className="font-medium text-slate-900">
-                            {line.name}
-                            {line.itemType === "direct" && (
-                              <span className="ms-1 rounded bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-violet-700">Direct</span>
-                            )}
-                            {line.pricingMode === "wholesale" && (
-                              <span className="ms-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-700">Wholesale</span>
-                            )}
+                          <p className="font-medium text-slate-900">{line.name}</p>
+                          <p className="text-xs text-slate-400">
+                            {line.sku}{line.barcode ? ` · ${line.barcode}` : ""}
                           </p>
-                          <p className="text-xs text-slate-400">{money(line.sellingPrice)} · {line.sku}</p>
-                          {(line.flavour || line.barcode) && (
-                            <p className="text-xs text-slate-400">
-                              {[line.flavour, line.barcode].filter(Boolean).join(" · ")}
-                            </p>
-                          )}
-                          <p className="text-xs font-medium text-emerald-700">
-                            Refund {money(line.unitRefund ?? line.sellingPrice)} per unit
-                          </p>
-                          {(line.discountApplied ?? 0) > 0 && (
-                            <p className="text-[10px] text-amber-600">
-                              Discount/benefit deducted: {money(line.discountApplied ?? 0)}
-                            </p>
-                          )}
                         </td>
-                        <td className="px-3 py-2 text-right">{line.quantity}</td>
-                        <td className="px-3 py-2 text-right">{line.returnedQuantity}</td>
                         <td className="px-3 py-2 text-right">
                           <Input
                             type="number"
-                            data-testid={`refund-qty-${line.lineId}`}
-                            min="0"
-                            max={line.returnableQuantity}
+                            min="1"
                             step="1"
-                            value={refundLines[line.lineId]?.quantity ?? ""}
-                            disabled={line.returnableQuantity <= 0}
-                            onChange={(e) =>
-                              setRefundLines((prev) => ({
-                                ...prev,
-                                [line.lineId]: { ...(prev[line.lineId] ?? { restock: true }), quantity: e.target.value },
-                              }))
-                            }
+                            data-testid={`return-qty-${line.productId}`}
+                            value={line.quantity}
+                            onChange={(e) => updateReturnLine(line.productId, { quantity: e.target.value })}
                             className="ms-auto w-20"
                           />
-                          <p className="mt-0.5 text-[10px] text-slate-400">{line.returnableQuantity} left</p>
                         </td>
-                        <td className="px-3 py-2 text-center">
-                          <input
-                            type="checkbox"
-                            checked={refundLines[line.lineId]?.restock !== false}
-                            disabled={line.itemType === "direct" || line.returnableQuantity <= 0}
-                            onChange={(e) =>
-                              setRefundLines((prev) => ({
-                                ...prev,
-                                [line.lineId]: { ...(prev[line.lineId] ?? { quantity: "" }), restock: e.target.checked },
-                              }))
-                            }
-                            className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                        <td className="px-3 py-2 text-right">
+                          <Input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            value={line.unitPrice}
+                            onChange={(e) => updateReturnLine(line.productId, { unitPrice: e.target.value })}
+                            className="ms-auto w-24"
                           />
                         </td>
+                        <td className="px-3 py-2 text-right font-medium">{money(lineQty * linePrice)}</td>
+                        <td className="px-3 py-2 text-right">
+                          <button
+                            type="button"
+                            onClick={() => removeReturnLine(line.productId)}
+                            className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                            aria-label={`Remove ${line.name}`}
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        </td>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <FormField label="Transaction type">
-                  <Select
-                    value={refundMode}
-                    onChange={(v) => setRefundMode(v as "refund" | "exchange")}
-                    options={[
-                      { value: "refund", label: "Refund only" },
-                      { value: "exchange", label: "Exchange with current cart" },
-                    ]}
-                  />
-                </FormField>
-                <FormField label="Reason" required>
-                  <div className="space-y-2">
-                    <Select
-                      value={refundReasonChoice}
-                      onChange={setRefundReasonChoice}
-                      options={REFUND_REASONS}
-                    />
-                    {refundReasonChoice === OTHER_REASON && (
-                      <Input
-                        value={refundCustomReason}
-                        onChange={(e) => setRefundCustomReason(e.target.value)}
-                        placeholder="Describe the reason"
-                        autoFocus
-                      />
-                    )}
-                  </div>
-                </FormField>
-              </div>
-
-              {refundMode === "exchange" && (
-                <div className="rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm text-blue-800">
-                  Replacement cart: {cart.reduce((s, i) => s + i.quantity, 0)} item(s) · {money(totals.total)}
-                  {cart.length === 0 && <span className="block text-xs text-blue-700">Add replacement items to the cart first.</span>}
-                </div>
-              )}
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <FormField label="Refund method (when refund exceeds replacement)">
-                  <Select
-                    value={refundMethod}
-                    onChange={(v) => setRefundMethod(v as typeof refundMethod)}
-                    options={[
-                      { value: "cash", label: "Cash" },
-                      { value: "card", label: "Card" },
-                      { value: "transfer", label: "Bank transfer" },
-                      { value: "credit", label: "Store credit" },
-                    ]}
-                  />
-                </FormField>
-                {refundMode === "exchange" && refundNet > 0 && (
-                  <FormField label="Collect difference via">
-                    <Select
-                      value={refundPayMethod}
-                      onChange={(v) => setRefundPayMethod(v as typeof refundPayMethod)}
-                      options={[
-                        { value: "cash", label: "Cash" },
-                        { value: "card", label: "Card" },
-                        { value: "transfer", label: "Bank transfer" },
-                      ]}
-                    />
-                  </FormField>
-                )}
-              </div>
-
-              <FormField label="Note">
-                <Textarea rows={2} value={refundNote} onChange={(e) => setRefundNote(e.target.value)} placeholder="Optional note" />
-              </FormField>
-
-              <div className="space-y-1 rounded-xl bg-slate-50 p-3 text-sm">
-                <div className="flex justify-between text-slate-600"><span>Refund value</span><span>{money(refundSelection.total)}</span></div>
-                {refundMode === "exchange" && (
-                  <div className="flex justify-between text-slate-600"><span>Replacement total</span><span>{money(refundReplacementTotal)}</span></div>
-                )}
-                <div className="flex justify-between border-t border-slate-200 pt-1 text-base font-bold text-slate-900">
-                  <span>{refundNet > 0 ? "Collect from customer" : refundNet < 0 ? "Refund to customer" : "Even exchange"}</span>
-                  <span>{money(Math.abs(refundNet))}</span>
-                </div>
-                <p className="text-xs text-slate-500">
-                  Returned stock is restored only for lines marked Restock. Direct-sale lines never affect inventory.
-                  Earned reward credit is reversed proportionally.
-                </p>
-              </div>
-            </>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
+
+          {returnError && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{returnError}</p>}
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <FormField label="Reason" required>
+              <div className="space-y-2">
+                <Select value={returnReasonChoice} onChange={setReturnReasonChoice} options={REFUND_REASONS} />
+                {returnReasonChoice === OTHER_REASON && (
+                  <Input
+                    value={returnCustomReason}
+                    onChange={(e) => setReturnCustomReason(e.target.value)}
+                    placeholder="Describe the reason"
+                  />
+                )}
+              </div>
+            </FormField>
+            <FormField label="Refund method">
+              <Select
+                value={returnMethod}
+                onChange={(v) => setReturnMethod(v as "cash" | "card" | "transfer")}
+                options={[
+                  { value: "cash", label: "Cash" },
+                  { value: "card", label: "Card" },
+                  { value: "transfer", label: "Bank transfer" },
+                ]}
+              />
+            </FormField>
+          </div>
+
+          <FormField label="Note">
+            <Textarea rows={2} value={returnNote} onChange={(e) => setReturnNote(e.target.value)} placeholder="Optional note" />
+          </FormField>
+
+          <div className="space-y-1 rounded-xl bg-slate-50 p-3 text-sm">
+            <div className="flex justify-between text-slate-600"><span>Total refund</span><span>{money(returnTotal)}</span></div>
+            <p className="text-xs text-slate-500">
+              Returned items are restocked automatically and reduce net sales. No restock checkbox is needed.
+            </p>
+          </div>
         </div>
       </Modal>
 
@@ -2460,13 +2456,51 @@ export function PosClient({
 
       {/* Customer picker */}
       <Modal open={customerModalOpen} onClose={() => setCustomerModalOpen(false)} title={tr.pos.customer} size="sm">
-        <Input
-          ref={customerSearchRef}
-          value={customerSearch}
-          onChange={(e) => setCustomerSearch(e.target.value)}
-          placeholder={tr.common.search}
-          autoFocus
-        />
+        <div className="flex items-center gap-2">
+          <Input
+            ref={customerSearchRef}
+            value={customerSearch}
+            onChange={(e) => setCustomerSearch(e.target.value)}
+            placeholder={tr.common.search}
+            autoFocus
+          />
+          <Button
+            type="button"
+            variant="secondary"
+            className="shrink-0"
+            onClick={() => setNewCustomerOpen((v) => !v)}
+            data-testid="pos-new-customer"
+          >
+            <Plus className="me-1 h-4 w-4" />
+            New
+          </Button>
+        </div>
+        {newCustomerOpen && (
+          <div className="mt-3 space-y-2 rounded-lg border border-blue-200 bg-blue-50 p-3">
+            <p className="text-xs font-semibold uppercase tracking-wide text-blue-700">Add new customer</p>
+            <Input
+              value={newCustomerName}
+              onChange={(e) => setNewCustomerName(e.target.value)}
+              placeholder="Customer name"
+              data-testid="pos-new-customer-name"
+            />
+            <Input
+              value={newCustomerPhone}
+              onChange={(e) => setNewCustomerPhone(e.target.value)}
+              placeholder="Phone (optional)"
+              data-testid="pos-new-customer-phone"
+            />
+            <Button
+              type="button"
+              size="sm"
+              loading={newCustomerSaving}
+              onClick={() => void createPosCustomer()}
+              data-testid="pos-new-customer-save"
+            >
+              Save customer
+            </Button>
+          </div>
+        )}
         <ul className="mt-3 max-h-72 divide-y divide-slate-100 overflow-auto">
           {customerResults.length === 0 && <li className="py-6 text-center text-sm text-slate-400">{tr.common.noData}</li>}
           {customerResults.map((c) => (
@@ -2480,7 +2514,7 @@ export function PosClient({
                   <p className="text-xs text-slate-400">
                     {c.phone}
                     {c.wholesaleEligible ? " · wholesale" : ""}
-                    {(c.bonusPercent ?? 0) > 0 ? ` · ${c.bonusPercent}% bonus` : ""}
+                    {customerBonusEnabled && customerBonusPercent > 0 ? ` · ${customerBonusPercent}% bonus` : ""}
                   </p>
                 </div>
                 <div className="text-end">

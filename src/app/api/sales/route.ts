@@ -28,6 +28,8 @@ const checkoutSchema = z.object({
         productId: z.string().min(1),
         quantity: z.number().int().min(1).max(10000),
         unitDiscount: z.number().min(0).default(0),
+        /** This line's discount type; independent from the sale-level discount type. */
+        unitDiscountType: z.enum(["amount", "percent"]).optional(),
         /** Barcode scanned for this line (optional; enables flavour reporting). */
         barcode: z.string().trim().max(80).optional().default(""),
         /** Flavour/variant label shown with the line (server re-reads it too). */
@@ -156,21 +158,21 @@ export async function POST(req: NextRequest) {
 
     // Settings enforcement: cashiers cannot exceed the configured maximum percent discount.
     // Applies to the sale-level discount and to every line-level percent discount.
-    if (data.discountType === "percent") {
-      const maxPercent = settings.maxCashierDiscountPercent;
-      if (data.discount > maxPercent) {
-        return NextResponse.json(
-          badRequest(`Discount ${data.discount}% exceeds the maximum allowed (${maxPercent}%)`),
-          { status: 400 }
-        );
-      }
-      const overLine = data.items.find((i) => i.unitDiscount > maxPercent);
-      if (overLine) {
-        return NextResponse.json(
-          badRequest(`Item discount ${overLine.unitDiscount}% exceeds the maximum allowed (${maxPercent}%)`),
-          { status: 400 }
-        );
-      }
+    const maxPercent = settings.maxCashierDiscountPercent;
+    if (data.discountType === "percent" && data.discount > maxPercent) {
+      return NextResponse.json(
+        badRequest(`Discount ${data.discount}% exceeds the maximum allowed (${maxPercent}%)`),
+        { status: 400 }
+      );
+    }
+    const overLine = data.items.find(
+      (i) => (i.unitDiscountType ?? data.discountType) === "percent" && i.unitDiscount > maxPercent
+    );
+    if (overLine) {
+      return NextResponse.json(
+        badRequest(`Item discount ${overLine.unitDiscount}% exceeds the maximum allowed (${maxPercent}%)`),
+        { status: 400 }
+      );
     }
 
     // Wholesale pricing is a server-authorised price tier, never a client claim.
@@ -189,7 +191,15 @@ export async function POST(req: NextRequest) {
     // while stock is still validated once for the whole product further down.
     const merged = new Map<
       string,
-      { productId: string; quantity: number; unitDiscount: number; barcode: string; flavour: string; pricingMode?: "retail" | "wholesale" }
+      {
+        productId: string;
+        quantity: number;
+        unitDiscount: number;
+        unitDiscountType?: "amount" | "percent";
+        barcode: string;
+        flavour: string;
+        pricingMode?: "retail" | "wholesale";
+      }
     >();
     for (const item of data.items) {
       const barcode = item.barcode.trim().toUpperCase();
@@ -205,6 +215,7 @@ export async function POST(req: NextRequest) {
           productId: item.productId,
           quantity: item.quantity,
           unitDiscount: item.unitDiscount,
+          unitDiscountType: item.unitDiscountType,
           barcode,
           flavour: item.flavour.trim(),
           pricingMode: item.pricingMode,

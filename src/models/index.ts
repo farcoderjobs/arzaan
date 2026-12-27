@@ -133,6 +133,8 @@ export type IProductDocument = Document & {
   parentProductId: mongoose.Types.ObjectId | null;
   variantName: string;
   status: "active" | "inactive" | "archived";
+  /** When true and active, the product is shown on the public online store. */
+  addToOnline: boolean;
   branchId: mongoose.Types.ObjectId | null;
   /** Incremented inside the checkout transaction as a stock concurrency guard. */
   stockVersion: number;
@@ -196,6 +198,9 @@ export type ISaleItemSnapshot = {
   sellingPrice: number;
   costPrice: number;
   discount: number;
+  /** Manual per-line discount input and its own type (held-sale resume). */
+  unitDiscount?: number;
+  unitDiscountType?: "amount" | "percent";
   tax: number;
   subtotal: number;
   /** Origin of the consumed batch, when it is known (null = unassigned). */
@@ -293,6 +298,8 @@ export type IPurchaseItemSnapshot = {
 
 export type IPurchaseDocument = Document & {
   purchaseNumber: string;
+  /** Supplier's invoice number (optional human reference). */
+  invoiceNumber: string;
   branchId: mongoose.Types.ObjectId;
   /** Stock destination: the shop itself or a standalone warehouse. */
   locationType: "shop" | "warehouse";
@@ -551,7 +558,8 @@ export type ISaleReturnDocument = Document & {
   returnNumber: string;
   /** Client-generated idempotency key for POS refunds/exchanges. */
   clientTransactionId: string | null;
-  saleId: mongoose.Types.ObjectId;
+  /** Original sale; null for a direct product return made at the POS. */
+  saleId: mongoose.Types.ObjectId | null;
   branchId: mongoose.Types.ObjectId | null;
   customerId: mongoose.Types.ObjectId | null;
   userId: mongoose.Types.ObjectId;
@@ -677,6 +685,8 @@ export type IDiscountOfferDocument = Document & {
   startDate: Date;
   /** Last day the offer is active (23:59:59.999). */
   endDate: Date;
+  /** Apply the offer to every product in the catalog. */
+  allProducts: boolean;
   /** Multi-select targets; any match makes the offer apply to a product. */
   departmentIds: mongoose.Types.ObjectId[];
   categoryIds: mongoose.Types.ObjectId[];
@@ -1091,6 +1101,7 @@ export const DiscountOfferSchema = new Schema<IDiscountOfferDocument>(
     percentage: { type: Number, required: true, min: 0.01, max: 100 },
     startDate: { type: Date, required: true },
     endDate: { type: Date, required: true },
+    allProducts: { type: Boolean, default: false },
     departmentIds: { type: [{ type: Schema.Types.ObjectId, ref: "Department" }], default: [] },
     categoryIds: { type: [{ type: Schema.Types.ObjectId, ref: "Category" }], default: [] },
     productIds: { type: [{ type: Schema.Types.ObjectId, ref: "Product" }], default: [] },
@@ -1154,6 +1165,7 @@ export const ProductSchema = new Schema<IProductDocument>(
     parentProductId: { type: Schema.Types.ObjectId, ref: "Product", default: null },
     variantName: { type: String, default: "", trim: true },
     status: { type: String, enum: ["active", "inactive", "archived"], default: "active" },
+    addToOnline: { type: Boolean, default: false },
     branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null },
     // Concurrency guard for shared stock. Checkout touches this field inside
     // its transaction so two registers selling the same product serialise
@@ -1173,6 +1185,7 @@ ProductSchema.index({ categoryId: 1 });
 ProductSchema.index({ brandId: 1 });
 ProductSchema.index({ departmentId: 1 });
 ProductSchema.index({ status: 1 });
+ProductSchema.index({ addToOnline: 1, status: 1 });
 ProductSchema.index({ branchId: 1 });
 
 export const InventoryMovementSchema = new Schema<IInventoryMovementDocument>(
@@ -1248,6 +1261,8 @@ export const SaleSchema = new Schema<ISaleDocument>(
         sellingPrice: { type: Number, required: true, min: 0 },
         costPrice: { type: Number, required: true, min: 0 },
         discount: { type: Number, default: 0, min: 0 },
+        unitDiscount: { type: Number, default: 0, min: 0 },
+        unitDiscountType: { type: String, enum: ["amount", "percent"], default: "amount" },
         tax: { type: Number, default: 0, min: 0 },
         subtotal: { type: Number, required: true, min: 0 },
         purchaseSource: { type: String, enum: ["import", "local", null], default: null },
@@ -1320,6 +1335,7 @@ export const PurchaseSchema = new Schema<IPurchaseDocument>(
     warehouseId: { type: Schema.Types.ObjectId, ref: "Warehouse", default: null },
     supplierId: { type: Schema.Types.ObjectId, ref: "Supplier", required: true },
     purchaseNumber: { type: String, required: true, trim: true },
+    invoiceNumber: { type: String, default: "", trim: true, maxlength: 100 },
     // Defaults to local so purchases created by older clients stay valid.
     purchaseSource: { type: String, enum: ["import", "local"], default: "local" },
     // Snapshotted department so a purchase stays attributed after a rename.
@@ -1603,7 +1619,7 @@ CashTransactionSchema.index({ branchId: 1, createdAt: -1 });
 export const SaleReturnSchema = new Schema<ISaleReturnDocument>(
   {
     returnNumber: { type: String, required: true, unique: true, trim: true },
-    saleId: { type: Schema.Types.ObjectId, ref: "Sale", required: true },
+    saleId: { type: Schema.Types.ObjectId, ref: "Sale", default: null },
     branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null },
     customerId: { type: Schema.Types.ObjectId, ref: "Customer", default: null },
     userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
@@ -1724,7 +1740,7 @@ export const StoreOrderSchema = new Schema<IStoreOrderDocument>(
     note: { type: String, default: "", trim: true },
     items: [
       {
-        productId: { type: Schema.Types.ObjectId, ref: "StoreProduct", required: true },
+        productId: { type: Schema.Types.ObjectId, ref: "Product", required: true },
         name: { type: String, required: true },
         price: { type: Number, required: true, min: 0 },
         quantity: { type: Number, required: true, min: 1 },

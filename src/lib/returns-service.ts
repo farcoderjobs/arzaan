@@ -1,5 +1,5 @@
 import mongoose from "mongoose";
-import { Sale, SaleReturn, InventoryMovement, ISaleItemSnapshot, ISaleReturnItemSnapshot } from "@/models";
+import { Sale, SaleReturn, InventoryMovement, Product, Department, ISaleItemSnapshot, ISaleReturnItemSnapshot } from "@/models";
 import { computeBonusReversal, round2 } from "@/lib/commerce";
 import { appendLedgerEntry } from "@/lib/customer-ledger";
 import { appendBonusEntry } from "@/lib/bonus";
@@ -637,6 +637,187 @@ export async function rejectSaleReturn(returnId: string, approverUserId: string)
   saleReturn.approvedBy = new mongoose.Types.ObjectId(approverUserId);
   await saleReturn.save();
   return { id: saleReturn._id.toString(), status: "rejected" };
+}
+
+export type DirectReturnItemInput = {
+  productId: string;
+  quantity: number;
+  /** Refund price per unit; defaults to the product's current selling price. */
+  unitPrice?: number;
+};
+
+export type CreateDirectReturnInput = {
+  items: DirectReturnItemInput[];
+  userId: string;
+  branchId: string | null;
+  refundMethod: "cash" | "card" | "transfer";
+  reason: string;
+  note?: string;
+  clientTransactionId?: string | null;
+};
+
+/**
+ * Product-based return made directly at the POS (no original invoice needed).
+ * Stock is always restocked automatically and the refund reduces net sales via
+ * the approved SaleReturn row.
+ */
+export async function createDirectReturn(input: CreateDirectReturnInput) {
+  await connectDB();
+  if (!input.items || input.items.length === 0) {
+    throw new ReturnValidationError("EMPTY_RETURN", "Select at least one product to return");
+  }
+
+  const session = await mongoose.startSession();
+  let created: {
+    id: string;
+    returnNumber: string;
+    total: number;
+    status: string;
+    refundAmount: number;
+    bonusReversed: number;
+  };
+
+  try {
+    await session.withTransaction(async () => {
+      if (input.clientTransactionId) {
+        const existing = await SaleReturn.findOne({ clientTransactionId: input.clientTransactionId }).session(session).lean();
+        if (existing) {
+          created = {
+            id: existing._id.toString(),
+            returnNumber: existing.returnNumber,
+            total: existing.total,
+            status: existing.status,
+            refundAmount: existing.total,
+            bonusReversed: 0,
+          };
+          return;
+        }
+      }
+
+      const ids = [...new Set(input.items.map((i) => i.productId))].filter((id) => mongoose.Types.ObjectId.isValid(id));
+      const products = await Product.find({ _id: { $in: ids } }).session(session).lean();
+      const productMap = new Map(products.map((p) => [p._id.toString(), p]));
+
+      const departmentIds = [...new Set(products.map((p) => (p.departmentId ? p.departmentId.toString() : "")).filter(Boolean))];
+      const departments = departmentIds.length
+        ? await Department.find({ _id: { $in: departmentIds } }).select("name").session(session).lean()
+        : [];
+      const departmentNames = new Map(departments.map((d) => [d._id.toString(), d.name]));
+
+      const returnItems: ISaleReturnItemSnapshot[] = [];
+      for (const item of input.items) {
+        const product = productMap.get(item.productId);
+        if (!product) throw new ReturnValidationError("PRODUCT_NOT_FOUND", "Selected product was not found");
+        const quantity = Math.floor(Number(item.quantity));
+        if (!Number.isFinite(quantity) || quantity < 1) {
+          throw new ReturnValidationError("INVALID_QUANTITY", `Enter a valid return quantity for ${product.name}`);
+        }
+        const requestedPrice = Number(item.unitPrice);
+        const unitPrice = Number.isFinite(requestedPrice) && requestedPrice >= 0 ? round2(requestedPrice) : round2(product.sellingPrice);
+        const departmentId = product.departmentId ? product.departmentId.toString() : null;
+        returnItems.push({
+          productId: product._id,
+          itemType: "inventory",
+          sourceLineId: "",
+          // Restock is automatic — the POS has no restock checkbox.
+          restock: true,
+          pricingMode: "retail",
+          barcode: product.barcode ?? "",
+          flavour: product.barcodeLabel ?? "",
+          name: product.name,
+          sku: product.sku,
+          quantity,
+          sellingPrice: unitPrice,
+          costPrice: product.costPrice ?? 0,
+          discount: 0,
+          tax: 0,
+          subtotal: round2(unitPrice * quantity),
+          departmentId: departmentId ? new mongoose.Types.ObjectId(departmentId) : null,
+          departmentName: departmentId ? departmentNames.get(departmentId) ?? "" : "",
+        });
+      }
+
+      const total = round2(returnItems.reduce((sum, i) => sum + i.subtotal, 0));
+      const returnNumber = makeReturnNumber();
+      const branchId = input.branchId ?? (products[0]?.branchId ? products[0].branchId.toString() : null);
+
+      const returnDocs = await SaleReturn.create(
+        [
+          {
+            returnNumber,
+            clientTransactionId: input.clientTransactionId ?? null,
+            saleId: null,
+            branchId: branchId ? new mongoose.Types.ObjectId(branchId) : null,
+            customerId: null,
+            userId: input.userId,
+            employeeId: input.userId,
+            departmentId: null,
+            departmentName: "",
+            status: "approved",
+            items: returnItems,
+            subtotal: total,
+            discount: 0,
+            tax: 0,
+            total,
+            refundMethod: input.refundMethod,
+            reason: input.reason.slice(0, 300),
+            note: (input.note ?? "").slice(0, 300),
+            replacementTotal: 0,
+            netAmount: -total,
+            bonusReversed: 0,
+            approvedBy: input.userId,
+            approvedAt: new Date(),
+          },
+        ],
+        { session }
+      );
+      const saleReturn = returnDocs[0];
+
+      // Automatic inventory restock for every returned unit.
+      const movements = returnItems.map((item) => ({
+        productId: item.productId,
+        branchId: branchId ? new mongoose.Types.ObjectId(branchId) : null,
+        movementType: "CUSTOMER_RETURN_IN" as const,
+        quantity: item.quantity,
+        unitCost: item.costPrice,
+        referenceType: "return" as const,
+        referenceId: saleReturn._id,
+        note: `POS return ${returnNumber}`,
+        userId: new mongoose.Types.ObjectId(input.userId),
+      }));
+      if (movements.length > 0) {
+        await InventoryMovement.insertMany(movements, { session });
+      }
+
+      if (input.refundMethod === "cash") {
+        await recordCashMovementIfDrawerOpen(
+          {
+            userId: input.userId,
+            branchId,
+            type: "refund",
+            amount: -total,
+            description: `POS return ${returnNumber}`,
+            referenceType: "sale_return",
+            referenceId: saleReturn._id.toString(),
+          },
+          session
+        );
+      }
+
+      created = {
+        id: saleReturn._id.toString(),
+        returnNumber,
+        total,
+        status: "approved",
+        refundAmount: total,
+        bonusReversed: 0,
+      };
+    });
+  } finally {
+    await session.endSession();
+  }
+
+  return created!;
 }
 
 export type { ISaleReturnItemSnapshot };

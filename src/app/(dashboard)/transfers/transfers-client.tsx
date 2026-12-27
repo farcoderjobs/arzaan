@@ -59,6 +59,7 @@ interface TransfersClientProps {
 
 interface DraftLine {
   productId: string;
+  productQuery: string;
   quantity: string;
 }
 
@@ -78,13 +79,12 @@ export function TransfersClient({ canCreate, canDispatch, canReceive, canCancel 
   const [warehouses, setWarehouses] = useState<WarehouseOption[]>([]);
   const [status, setStatus] = useState("");
   const [inTransitUnits, setInTransitUnits] = useState(0);
-  const [products, setProducts] = useState<Array<{ _id: string; name: string; sku: string }>>([]);
   const [createOpen, setCreateOpen] = useState(false);
   const [form, setForm] = useState({
     fromBranchId: "",
     toBranchId: "",
     note: "",
-    lines: [{ productId: "", quantity: "1" }] as DraftLine[],
+    lines: [{ productId: "", productQuery: "", quantity: "1" }] as DraftLine[],
   });
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -120,20 +120,6 @@ export function TransfersClient({ canCreate, canDispatch, canReceive, canCancel 
     })();
   }, [load]);
 
-  useEffect(() => {
-    const loadProducts = async () => {
-      try {
-        const res = await fetch("/api/products?perPage=100");
-        if (!res.ok) return;
-        const body = await res.json();
-        setProducts((body.products ?? []).map((p: { _id: string; name: string; sku: string }) => ({ _id: p._id, name: p.name, sku: p.sku })));
-      } catch {
-        // product list is only needed for the create modal
-      }
-    };
-    void loadProducts();
-  }, []);
-
   // Each endpoint is either a branch (shop) or a standalone warehouse.
   const locations = [
     ...branches.map((b) => ({
@@ -162,7 +148,7 @@ export function TransfersClient({ canCreate, canDispatch, canReceive, canCancel 
       fromBranchId: from,
       toBranchId: to,
       note: "",
-      lines: [{ productId: products[0]?._id ?? "", quantity: "1" }],
+      lines: [{ productId: "", productQuery: "", quantity: "1" }],
     });
     setCreateOpen(true);
   };
@@ -383,15 +369,22 @@ export function TransfersClient({ canCreate, canDispatch, canReceive, canCancel 
           <div className="space-y-2">
             {form.lines.map((line, index) => (
               <div key={index} className="grid gap-2 sm:grid-cols-[1fr_120px_40px]">
-                <Select
-                  value={line.productId}
-                  onChange={(v) => {
+                <TransferProductPicker
+                  query={line.productQuery}
+                  onQueryChange={(value) => {
                     const lines = [...form.lines];
-                    lines[index] = { ...lines[index], productId: v };
+                    lines[index] = { ...lines[index], productQuery: value, productId: "" };
                     setForm({ ...form, lines });
                   }}
-                  options={products.map((p) => ({ value: p._id, label: `${p.name}${p.sku ? ` — ${p.sku}` : ""}` }))}
-                  placeholder="Select product"
+                  onSelect={(product) => {
+                    const lines = [...form.lines];
+                    lines[index] = {
+                      ...lines[index],
+                      productId: product._id,
+                      productQuery: `${product.name} (${product.sku})`,
+                    };
+                    setForm({ ...form, lines });
+                  }}
                 />
                 <Input
                   type="number"
@@ -416,7 +409,7 @@ export function TransfersClient({ canCreate, canDispatch, canReceive, canCancel 
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => setForm({ ...form, lines: [...form.lines, { productId: "", quantity: "1" }] })}
+              onClick={() => setForm({ ...form, lines: [...form.lines, { productId: "", productQuery: "", quantity: "1" }] })}
             >
               Add line
             </Button>
@@ -476,6 +469,105 @@ export function TransfersClient({ canCreate, canDispatch, canReceive, canCancel 
           </FormField>
         </div>
       </Modal>
+    </div>
+  );
+}
+
+type TransferPickerProduct = {
+  _id: string;
+  name: string;
+  sku: string;
+  barcode?: string;
+};
+
+/** Searchable transfer product picker: finds products by name, SKU or barcode. */
+function TransferProductPicker({
+  query,
+  onQueryChange,
+  onSelect,
+}: {
+  query: string;
+  onQueryChange: (value: string) => void;
+  onSelect: (product: TransferPickerProduct) => void;
+}) {
+  const [results, setResults] = useState<TransferPickerProduct[]>([]);
+  const [open, setOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    const term = query.trim();
+    if (!term || (term.includes("(") && term.endsWith(")"))) {
+      const clearTimer = setTimeout(() => setResults([]), 0);
+      return () => clearTimeout(clearTimer);
+    }
+    const timer = setTimeout(async () => {
+      setLoading(true);
+      try {
+        const res = await fetch(`/api/products?search=${encodeURIComponent(term)}&perPage=10`);
+        if (!res.ok) return;
+        const body = (await res.json()) as { products?: TransferPickerProduct[] };
+        setResults(body.products ?? []);
+        setOpen(true);
+      } catch {
+        setResults([]);
+      } finally {
+        setLoading(false);
+      }
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  const choose = (product: TransferPickerProduct) => {
+    onSelect(product);
+    setOpen(false);
+    setResults([]);
+  };
+
+  return (
+    <div className="relative">
+      <Input
+        value={query}
+        onChange={(e) => {
+          onQueryChange(e.target.value);
+          setOpen(true);
+        }}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setTimeout(() => setOpen(false), 150)}
+        onKeyDown={(e) => {
+          if (e.key !== "Enter") return;
+          e.preventDefault();
+          const term = query.trim().toLowerCase();
+          const exact = results.find(
+            (p) => (p.barcode ?? "").toLowerCase() === term || p.sku.toLowerCase() === term
+          );
+          const target = exact ?? results[0];
+          if (target) choose(target);
+        }}
+        placeholder="Search or scan name, SKU, barcode…"
+      />
+      {open && query.trim().length > 0 && !(query.includes("(") && query.endsWith(")")) && (
+        <ul className="absolute z-20 mt-1 max-h-56 w-full overflow-auto rounded-lg border border-slate-200 bg-white shadow-lg">
+          {loading && <li className="px-3 py-2 text-xs text-slate-400">Searching…</li>}
+          {!loading && results.length === 0 && (
+            <li className="px-3 py-2 text-xs text-slate-400">No matching product</li>
+          )}
+          {results.map((p) => (
+            <li key={p._id}>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => choose(p)}
+                className="flex w-full flex-col items-start px-3 py-2 text-left text-sm hover:bg-slate-50"
+              >
+                <span className="block w-full truncate font-medium text-slate-900">{p.name}</span>
+                <span className="block w-full truncate text-xs text-slate-400">
+                  {p.sku}{p.barcode ? ` · ${p.barcode}` : ""}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

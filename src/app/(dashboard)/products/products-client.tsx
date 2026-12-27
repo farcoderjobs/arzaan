@@ -12,12 +12,13 @@ import { ConfirmDialog } from "@/components/ui/confirm";
 import { success, error } from "@/utils/toast";
 import { apiErrorMessage } from "@/lib/api";
 import { cn } from "@/utils/classname";
-import { Plus, Edit, Eye, Toggle } from "@/components/ui/icons";
+import { Plus, Edit, Eye, Toggle, Trash } from "@/components/ui/icons";
 import { productBarcodeRows } from "@/lib/product-barcodes";
 
 interface ProductsClientProps {
   user: SessionUser;
   canCreate: boolean;
+  canDelete?: boolean;
 }
 
 type ProductStatus = "active" | "inactive";
@@ -44,6 +45,7 @@ type ProductRow = {
   discount?: number;
   reorderPoint?: number;
   status?: string;
+  addToOnline?: boolean;
 };
 
 const STATUS_OPTIONS = [
@@ -52,7 +54,7 @@ const STATUS_OPTIONS = [
   { value: "inactive", label: "Inactive" },
 ];
 
-export function ProductsClient({ user, canCreate }: ProductsClientProps) {
+export function ProductsClient({ user, canCreate, canDelete = false }: ProductsClientProps) {
   const router = useRouter();
   const searchParams = useSearchParams();
   const [page, setPage] = useState(1);
@@ -82,12 +84,24 @@ export function ProductsClient({ user, canCreate }: ProductsClientProps) {
     minimumStock: "",
     description: "",
     status: "active" as ProductStatus,
+    addToOnline: false,
   });
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [barcodeBulk, setBarcodeBulk] = useState("");
   const [saving, setSaving] = useState(false);
   const [toggleTarget, setToggleTarget] = useState<ProductRow | null>(null);
   const [toggling, setToggling] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<ProductRow | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  // Excel/CSV import
+  const [importOpen, setImportOpen] = useState(false);
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [importResult, setImportResult] = useState<{
+    created: number;
+    skipped: number;
+    errors: Array<{ row: number; message: string }>;
+  } | null>(null);
   const [categories, setCategories] = useState<{ _id: string; name: string }[]>([]);
   const [brands, setBrands] = useState<{ _id: string; name: string }[]>([]);
   const [departments, setDepartments] = useState<{ _id: string; name: string }[]>([]);
@@ -175,6 +189,7 @@ export function ProductsClient({ user, canCreate }: ProductsClientProps) {
       minimumStock: "",
       description: "",
       status: "active",
+      addToOnline: false,
     });
     setBarcodeBulk("");
     setFormErrors({});
@@ -190,8 +205,14 @@ export function ProductsClient({ user, canCreate }: ProductsClientProps) {
         const rows = productBarcodeRows(product).map((b) => ({ code: b.code, label: b.flavour }));
         return rows.length > 0 ? rows : [{ code: "", label: "" }];
       })(),
-      categoryId: product.categoryId?.toString() ?? "",
-      brandId: product.brandId?.toString() ?? "",
+      categoryId:
+        typeof product.categoryId === "string"
+          ? product.categoryId
+          : product.categoryId?._id ?? "",
+      brandId:
+        typeof product.brandId === "string"
+          ? product.brandId
+          : product.brandId?._id ?? "",
       departmentId:
         typeof product.departmentId === "string"
           ? product.departmentId
@@ -205,6 +226,7 @@ export function ProductsClient({ user, canCreate }: ProductsClientProps) {
       minimumStock: product.reorderPoint?.toString() ?? "",
       description: product.description ?? "",
       status: (product.status ?? "active") as ProductStatus,
+      addToOnline: product.addToOnline === true,
     });
     setBarcodeBulk("");
     setFormErrors({});
@@ -326,6 +348,7 @@ export function ProductsClient({ user, canCreate }: ProductsClientProps) {
         minimumStock: form.minimumStock ? Number(form.minimumStock) : 0,
         description: form.description.trim(),
         status: form.status,
+        addToOnline: form.addToOnline,
       };
       const res = await fetch("/api/products", {
         method: "POST",
@@ -392,6 +415,61 @@ export function ProductsClient({ user, canCreate }: ProductsClientProps) {
       if (done) setToggleTarget(null);
     } finally {
       setToggling(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      const res = await fetch("/api/products", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: deleteTarget._id.toString() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        error("Error", apiErrorMessage(data, "Failed to delete product"));
+        return;
+      }
+      success("Success", data?.message ?? "Product deleted");
+      setDeleteTarget(null);
+      loadProducts();
+    } catch {
+      error("Error", "Failed to delete product");
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const submitImport = async () => {
+    if (!importFile) {
+      error("No file", "Choose an Excel or CSV file first");
+      return;
+    }
+    setImporting(true);
+    setImportResult(null);
+    try {
+      const body = new FormData();
+      body.append("file", importFile);
+      const res = await fetch("/api/products/import", { method: "POST", body });
+      const data = await res.json();
+      if (!res.ok) {
+        error("Import failed", apiErrorMessage(data, "Could not import the file"));
+        return;
+      }
+      const result = data.data as { created: number; skipped: number; errors: Array<{ row: number; message: string }> };
+      setImportResult(result);
+      if (result.created > 0) {
+        success("Import complete", `Added ${result.created} product(s)`);
+        loadProducts();
+      } else {
+        error("Nothing imported", "Check the skipped rows below");
+      }
+    } catch {
+      error("Error", "Could not import the file");
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -516,16 +594,16 @@ export function ProductsClient({ user, canCreate }: ProductsClientProps) {
     },
     {
       key: "actions",
-      header: "",
-      className: "w-20",
+      header: "Actions",
+      className: "w-48 min-w-[190px]",
       render: (row: ProductRow) => (
-        <div className="flex items-center justify-end gap-1">
+        <div className="flex items-center justify-end gap-1 whitespace-nowrap">
           <button
             onClick={(e) => {
               e.stopPropagation();
               openView(row);
             }}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
             title="View"
           >
             <Eye className="h-4 w-4" />
@@ -536,7 +614,7 @@ export function ProductsClient({ user, canCreate }: ProductsClientProps) {
                 e.stopPropagation();
                 openEdit(row);
               }}
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              className="rounded-lg p-1.5 text-blue-600 hover:bg-blue-50 hover:text-blue-700"
               title="Edit"
             >
               <Edit className="h-4 w-4" />
@@ -548,7 +626,7 @@ export function ProductsClient({ user, canCreate }: ProductsClientProps) {
                 e.stopPropagation();
                 void openBarcodes(row);
               }}
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
               title="Manage barcodes"
             >
               <span className="text-sm leading-none">🏷️</span>
@@ -560,10 +638,22 @@ export function ProductsClient({ user, canCreate }: ProductsClientProps) {
                 e.stopPropagation();
                 void requestToggle(row);
               }}
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+              className="rounded-lg p-1.5 text-amber-600 hover:bg-amber-50 hover:text-amber-700"
               title={row.status === "active" ? "Deactivate" : "Reactivate"}
             >
               <Toggle className="h-4 w-4" />
+            </button>
+          )}
+          {canDelete && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                setDeleteTarget(row);
+              }}
+              className="rounded-lg p-1.5 text-red-600 hover:bg-red-50 hover:text-red-700"
+              title="Delete"
+            >
+              <Trash className="h-4 w-4" />
             </button>
           )}
         </div>
@@ -579,10 +669,22 @@ export function ProductsClient({ user, canCreate }: ProductsClientProps) {
         description="Manage your product catalog"
         actions={
           canCreate ? (
-            <Button onClick={openCreate}>
-              <Plus className="mr-2 h-4 w-4" />
-              Add Product
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setImportFile(null);
+                  setImportResult(null);
+                  setImportOpen(true);
+                }}
+              >
+                Import Excel
+              </Button>
+              <Button onClick={openCreate}>
+                <Plus className="mr-2 h-4 w-4" />
+                Add Product
+              </Button>
+            </div>
           ) : null
         }
       />
@@ -715,6 +817,7 @@ export function ProductsClient({ user, canCreate }: ProductsClientProps) {
                   <p className="text-slate-600">Department: <span className="font-medium text-slate-900">{selected.departmentName || "Shop"}</span></p>
                   <p className="text-slate-600">Purchase source: <span className="font-medium text-slate-900">{selected.purchaseSource === "import" ? "Import (China)" : selected.purchaseSource === "local" ? "Local" : "Not set"}</span></p>
                   <p className="text-slate-600">Status: {statusBadge(selected.status ?? "inactive")}</p>
+                  <p className="text-slate-600">Add to online: <span className="font-medium text-slate-900">{selected.addToOnline ? "Yes" : "No"}</span></p>
                   <p className="text-slate-600">Min stock: <span className="font-medium text-slate-900">{selected.reorderPoint ?? 0}</span></p>
                 </div>
               </div>
@@ -963,6 +1066,21 @@ export function ProductsClient({ user, canCreate }: ProductsClientProps) {
                 ]}
               />
             </FormField>
+
+            <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <input
+                type="checkbox"
+                checked={form.addToOnline}
+                onChange={(e) => setForm({ ...form, addToOnline: e.target.checked })}
+                className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500/40"
+              />
+              <span>
+                <span className="block text-sm font-medium text-slate-800">Add to online store</span>
+                <span className="block text-xs text-slate-500">
+                  When checked (and the product is active), it appears on the public online store.
+                </span>
+              </span>
+            </label>
           </div>
         )}
       </Modal>
@@ -1067,6 +1185,75 @@ export function ProductsClient({ user, canCreate }: ProductsClientProps) {
           </div>
         </div>
       </Modal>
+
+      {/* Excel/CSV product import */}
+      <Modal
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        title="Import Products from Excel"
+        size="md"
+        footer={[
+          <Button key="cancel" variant="secondary" onClick={() => setImportOpen(false)}>
+            Close
+          </Button>,
+          <Button key="import" loading={importing} disabled={!importFile} onClick={() => void submitImport()}>
+            Import Products
+          </Button>,
+        ]}
+      >
+        <div className="space-y-4 text-sm">
+          <p className="text-slate-600">
+            Download the Excel template. Fill one product per row using the columns only: Name is
+            required; SKU, Barcode, Category, Purchase Price, Selling Price and other columns are
+            optional. Do not change the header row.
+          </p>
+          <a
+            href="/api/products/import?template=1"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-blue-700 hover:bg-blue-50"
+            download
+          >
+            Download Excel Template (.xlsx)
+          </a>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-600">Excel or CSV file</label>
+            <input
+              type="file"
+              accept=".xlsx,.xls,.csv,.xml"
+              onChange={(e) => {
+                setImportFile(e.target.files?.[0] ?? null);
+                setImportResult(null);
+              }}
+              className="block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+            />
+          </div>
+          {importResult && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <p className="font-medium text-slate-800">
+                Added {importResult.created} product(s)
+                {importResult.skipped > 0 ? ` · Skipped ${importResult.skipped}` : ""}
+              </p>
+              {importResult.errors.length > 0 && (
+                <ul className="mt-2 max-h-40 space-y-1 overflow-auto text-xs text-red-600">
+                  {importResult.errors.map((err, i) => (
+                    <li key={i}>Row {err.row}: {err.message}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={handleDelete}
+        title="Delete product"
+        message={`Delete "${deleteTarget?.name}"? If the product has sales, purchases or stock history it will be archived instead.`}
+        confirmLabel="Delete"
+        variant="danger"
+        loading={deleting}
+      />
 
       <ConfirmDialog
         open={toggleTarget !== null}

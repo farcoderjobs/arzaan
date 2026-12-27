@@ -28,6 +28,8 @@ const createSchema = z.object({
   percentage: z.number().min(0.01, "Percentage must be greater than 0").max(100, "Percentage cannot exceed 100"),
   startDate: z.string().trim().min(1, "Start date is required"),
   endDate: z.string().trim().min(1, "End date is required"),
+  /** Apply to every product in the catalog. */
+  allProducts: z.boolean().default(false),
   /** Multi-select targets: a product matches any selected department/category/product. */
   departmentIds: z.array(objectIdField).max(500).default([]),
   categoryIds: z.array(objectIdField).max(500).default([]),
@@ -89,6 +91,7 @@ function toRow(offer: Record<string, unknown>) {
     percentage: offer.percentage,
     startDate: offer.startDate,
     endDate: offer.endDate,
+    allProducts: offer.allProducts === true,
     departmentIds: targetIds(offer.departmentIds),
     departmentNames: targetNames(offer.departmentIds),
     categoryIds: targetIds(offer.categoryIds),
@@ -136,14 +139,20 @@ async function validateTargets(data: {
   return null;
 }
 
-/** At least one target is required, otherwise the offer would never apply. */
-function validateSelection(data: { departmentIds: string[]; categoryIds: string[]; productIds: string[] }) {
+/** At least one target is required unless the offer applies to all products. */
+function validateSelection(data: {
+  allProducts?: boolean;
+  departmentIds: string[];
+  categoryIds: string[];
+  productIds: string[];
+}) {
+  if (data.allProducts) return null;
   if (
     uniqueIds(data.departmentIds).length === 0 &&
     uniqueIds(data.categoryIds).length === 0 &&
     uniqueIds(data.productIds).length === 0
   ) {
-    return "Select at least one department, category or product";
+    return "Select all products or at least one department, category or product";
   }
   return null;
 }
@@ -210,17 +219,20 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const targetError = await validateTargets(data);
-    if (targetError) return NextResponse.json(badRequest(targetError), { status: 400 });
+    if (!data.allProducts) {
+      const targetError = await validateTargets(data);
+      if (targetError) return NextResponse.json(badRequest(targetError), { status: 400 });
+    }
 
     const offer = await DiscountOffer.create({
       name: data.name.trim(),
       percentage: data.percentage,
       startDate,
       endDate,
-      departmentIds: uniqueIds(data.departmentIds),
-      categoryIds: uniqueIds(data.categoryIds),
-      productIds: uniqueIds(data.productIds),
+      allProducts: data.allProducts,
+      departmentIds: data.allProducts ? [] : uniqueIds(data.departmentIds),
+      categoryIds: data.allProducts ? [] : uniqueIds(data.categoryIds),
+      productIds: data.allProducts ? [] : uniqueIds(data.productIds),
       status: data.status,
       note: data.note.trim(),
       createdBy: user.id,
@@ -275,16 +287,19 @@ async function updateOffer(body: Record<string, unknown>, user: Awaited<ReturnTy
     );
   }
 
-  const targetError = await validateTargets(data);
-  if (targetError) return NextResponse.json(badRequest(targetError), { status: 400 });
+  if (!data.allProducts) {
+    const targetError = await validateTargets(data);
+    if (targetError) return NextResponse.json(badRequest(targetError), { status: 400 });
+  }
 
   offer.name = data.name.trim();
   offer.percentage = data.percentage;
   offer.startDate = startDate;
   offer.endDate = endDate;
-  offer.departmentIds = uniqueIds(data.departmentIds) as unknown as typeof offer.departmentIds;
-  offer.categoryIds = uniqueIds(data.categoryIds) as unknown as typeof offer.categoryIds;
-  offer.productIds = uniqueIds(data.productIds) as unknown as typeof offer.productIds;
+  offer.allProducts = data.allProducts;
+  offer.departmentIds = (data.allProducts ? [] : uniqueIds(data.departmentIds)) as unknown as typeof offer.departmentIds;
+  offer.categoryIds = (data.allProducts ? [] : uniqueIds(data.categoryIds)) as unknown as typeof offer.categoryIds;
+  offer.productIds = (data.allProducts ? [] : uniqueIds(data.productIds)) as unknown as typeof offer.productIds;
   offer.status = data.status;
   offer.note = data.note.trim();
   await offer.save();

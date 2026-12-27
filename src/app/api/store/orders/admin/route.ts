@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
 import { z } from "zod";
 import { connectDB } from "@/lib/mongodb";
-import { StoreOrder, StoreProduct } from "@/models";
+import { StoreOrder } from "@/models";
 import { requireSessionUser } from "@/lib/session";
 import { hasPermission } from "@/lib/authorization";
 import { PERMISSIONS } from "@/lib/permissions";
@@ -105,29 +105,11 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    // Restock on cancellation so the units go back on the storefront.
-    if (parsed.data.status === "canceled") {
-      const session = await mongoose.startSession();
-      try {
-        await session.withTransaction(async () => {
-          for (const item of order.items) {
-            await StoreProduct.updateOne(
-              { _id: item.productId },
-              { $inc: { stock: item.quantity } },
-              { session }
-            );
-          }
-          order.status = "canceled";
-          if (parsed.data.note) order.note = parsed.data.note.slice(0, 400);
-          await order.save({ session });
-        });
-      } finally {
-        await session.endSession();
-      }
-    } else {
-      order.status = parsed.data.status;
-      await order.save();
-    }
+    // Canceled orders no longer reserve storefront stock (stock is derived from
+    // inventory minus open online orders), so simply save the new status.
+    order.status = parsed.data.status;
+    if (parsed.data.note) order.note = parsed.data.note.slice(0, 400);
+    await order.save();
 
     await recordAuditLog({
       user,

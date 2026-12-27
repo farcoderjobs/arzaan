@@ -1,13 +1,11 @@
 import { NextResponse } from "next/server";
 import { connectDB } from "@/lib/mongodb";
-import { StoreProduct } from "@/models";
-import { categoryKeyFor, resolveStorefrontCategories } from "@/lib/store-categories";
+import { getStorefrontCatalog } from "@/lib/store-catalog";
 import { getLicenseState } from "@/lib/license";
 
 /**
  * GET /api/store/products  (PUBLIC — the ecommerce storefront)
- * Only active, in-catalog products are exposed. Prices come straight from the
- * admin-curated StoreProduct rows (separate from the POS product catalog).
+ * Shows active POS catalog products that have "Add to online" checked.
  */
 export async function GET() {
   const license = await getLicenseState();
@@ -23,31 +21,9 @@ export async function GET() {
 
   try {
     await connectDB();
-
-    const products = await StoreProduct.find({ status: "active" })
-      .sort({ featured: -1, createdAt: -1 })
-      .select("name slug description price compareAtPrice accent imageUrl category categoryId stock featured")
-      .lean();
-
-    // Categories come from the category collection (active, used categories only).
-    const categories = await resolveStorefrontCategories(products);
-
+    const { products, categories } = await getStorefrontCatalog();
     return NextResponse.json({
-      products: products.map((p) => ({
-        id: p._id.toString(),
-        name: p.name,
-        slug: p.slug,
-        description: p.description,
-        price: p.price,
-        compareAtPrice: p.compareAtPrice,
-        accent: p.accent,
-        imageUrl: p.imageUrl,
-        category: p.category,
-        categoryKey: categoryKeyFor(p),
-        stock: p.stock,
-        inStock: p.stock > 0,
-        featured: p.featured,
-      })),
+      products,
       categories,
       total: products.length,
     });

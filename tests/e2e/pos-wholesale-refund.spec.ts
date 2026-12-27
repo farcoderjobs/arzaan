@@ -106,31 +106,26 @@ test.describe.serial("POS wholesale & refunds", () => {
     await expect(toggle).toBeDisabled();
   });
 
-  test("refunds the original sale from inside the POS", async ({ page }) => {
+  test("returns a product directly from inside the POS", async ({ page }) => {
     const stockBeforeRefund = await dbStock(product._id);
 
     await login(page, ACCOUNTS.admin);
     await page.goto("/pos");
     await expect(page.locator("[data-pos]")).toBeVisible();
 
-    await page.getByTestId("open-refund").click();
-    await page.getByTestId("refund-invoice").fill(invoice);
-    await page.getByTestId("refund-lookup").click();
+    await page.getByTestId("open-return").click();
+    await page.getByTestId("return-search").fill(product.barcode);
+    const addButton = page.getByRole("button", { name: /Add ·/ }).first();
+    await expect(addButton).toBeVisible();
+    await addButton.click();
 
-    await expect(page.getByText(invoice).first()).toBeVisible();
-    const qty = page.locator('[data-testid^="refund-qty-"]').first();
+    const qty = page.locator('[data-testid^="return-qty-"]').first();
     await expect(qty).toBeVisible();
     await qty.fill("1");
-    await page.getByPlaceholder("e.g. wrong size").fill(`e2e refund ${runTag}`);
-    await page.getByTestId("refund-submit").click();
+    await page.getByPlaceholder("Optional note").fill(`e2e refund ${runTag}`);
+    await page.getByTestId("return-submit").click();
 
-    await expect(page.getByText(/Refund processed|Exchange completed/).last()).toBeVisible({ timeout: 30_000 });
-
-    const lookup = await fetch(
-      `${BASE_URL}/api/pos/sales-lookup?invoice=${encodeURIComponent(invoice)}`,
-      { headers: { cookie: `pos_access_token=${admin.token}` } }
-    ).then((r) => r.json());
-    expect(lookup.sale.items[0].returnableQuantity).toBe(0);
+    await expect(page.getByText(/Return processed/).last()).toBeVisible({ timeout: 30_000 });
     expect(await dbStock(product._id)).toBe(stockBeforeRefund + 1);
   });
 });

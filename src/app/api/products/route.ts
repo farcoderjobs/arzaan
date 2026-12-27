@@ -39,6 +39,8 @@ const createSchema = z.object({
   minimumStock: z.number().int().min(0).default(0),
   description: z.string().default(""),
   status: z.enum(["active", "inactive"]).default("active"),
+  /** Show this product on the public online store when active. */
+  addToOnline: z.boolean().default(false),
 });
 
 const saveSchema = createSchema.extend({
@@ -92,31 +94,34 @@ export async function GET(req: NextRequest) {
     const categoryId = searchParams.get("categoryId")?.trim() ?? "";
     const brandId = searchParams.get("brandId")?.trim() ?? "";
     const departmentId = searchParams.get("departmentId")?.trim() ?? "";
+    const onlineOnly = searchParams.get("online") === "1";
 
     const query: Record<string, unknown> = {};
     if (status) query.status = status;
+    if (onlineOnly) query.addToOnline = true;
     if (categoryId) query.categoryId = categoryId;
     if (brandId) query.brandId = brandId;
     if (departmentId) query.departmentId = departmentId;
 
     let textQuery: Record<string, unknown> = {};
+    const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     if (search) {
       textQuery = {
         $or: [
-          { name: { $regex: search, $options: "i" } },
-          { sku: { $regex: search, $options: "i" } },
-          { barcode: { $regex: search, $options: "i" } },
-          { barcodeLabel: { $regex: search, $options: "i" } },
-          { "barcodes.code": { $regex: search, $options: "i" } },
-          { "barcodes.label": { $regex: search, $options: "i" } },
+          { name: { $regex: escapedSearch, $options: "i" } },
+          { sku: { $regex: escapedSearch, $options: "i" } },
+          { barcode: { $regex: escapedSearch, $options: "i" } },
+          { barcodeLabel: { $regex: escapedSearch, $options: "i" } },
+          { "barcodes.code": { $regex: escapedSearch, $options: "i" } },
+          { "barcodes.label": { $regex: escapedSearch, $options: "i" } },
         ],
       };
     }
     if (skuFilter === "sku" && search) {
-      query.sku = { $regex: search, $options: "i" };
+      query.sku = { $regex: escapedSearch, $options: "i" };
       textQuery = {};
     } else if (skuFilter === "barcode" && search) {
-      query.barcode = { $regex: search, $options: "i" };
+      query.barcode = { $regex: escapedSearch, $options: "i" };
       textQuery = {};
     }
 
@@ -252,6 +257,7 @@ export async function POST(req: NextRequest) {
         reorderPoint: data.minimumStock,
         description: data.description.trim(),
         status: data.status,
+        addToOnline: data.addToOnline,
       });
 
       return NextResponse.json(success({ product }, "Product created"), { status: 201 });
@@ -329,6 +335,7 @@ export async function POST(req: NextRequest) {
     product.reorderPoint = data.minimumStock;
     product.description = data.description.trim();
     product.status = data.status;
+    product.addToOnline = data.addToOnline;
 
     await product.save();
 
@@ -393,9 +400,14 @@ export async function PATCH(req: NextRequest) {
 
     const statusSchema = z.object({
       id: z.string().min(1, "Product ID is required"),
-      status: z.enum(["active", "inactive"], {
-        errorMap: () => ({ message: "Status must be active or inactive" }),
-      }),
+      status: z
+        .enum(["active", "inactive"], {
+          errorMap: () => ({ message: "Status must be active or inactive" }),
+        })
+        .optional(),
+      addToOnline: z.boolean().optional(),
+    }).refine((d) => d.status !== undefined || d.addToOnline !== undefined, {
+      message: "Nothing to update",
     });
     const parsed = statusSchema.safeParse(await req.json());
     if (!parsed.success) {
@@ -412,13 +424,20 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json(notFound("Product not found"), { status: 404 });
     }
 
-    product.status = parsed.data.status;
+    if (parsed.data.status !== undefined) product.status = parsed.data.status;
+    if (parsed.data.addToOnline !== undefined) product.addToOnline = parsed.data.addToOnline;
     await product.save();
 
     return NextResponse.json(
       success(
         { product },
-        parsed.data.status === "active" ? "Product activated" : "Product deactivated"
+        parsed.data.status !== undefined
+          ? parsed.data.status === "active"
+            ? "Product activated"
+            : "Product deactivated"
+          : parsed.data.addToOnline
+            ? "Product added to online store"
+            : "Product removed from online store"
       )
     );
   } catch (error) {

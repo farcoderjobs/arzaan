@@ -9,8 +9,10 @@ export const round2 = (n: number): number => Math.round((n + Number.EPSILON) * 1
 export type PricingItemInput = {
   productId: string;
   quantity: number;
-  /** Discount for the line: absolute amount when discountType is "amount", percent 0-100 otherwise. */
+  /** Discount for the line: absolute amount when its type is "amount", percent 0-100 otherwise. */
   unitDiscount: number;
+  /** Line discount type. Defaults to the sale-level type for older callers. */
+  unitDiscountType?: "amount" | "percent";
   /**
    * Automatic offer discount resolved from active DiscountOffer documents.
    * Always a percentage of the line, added to the manual line discount and to
@@ -67,13 +69,15 @@ export type PricingResult = {
 export const MAX_DISCOUNT_PERCENT = 100;
 
 export function validateUnitDiscounts(
-  items: Array<{ unitDiscount: number }>,
+  items: Array<{ unitDiscount: number; unitDiscountType?: "amount" | "percent" }>,
   discountType: "amount" | "percent"
 ): string | null {
   for (let i = 0; i < items.length; i++) {
-    const d = items[i].unitDiscount;
+    const item = items[i];
+    const d = item.unitDiscount;
+    const type = item.unitDiscountType ?? discountType;
     if (!Number.isFinite(d) || d < 0) return `Invalid discount on item ${i + 1}`;
-    if (discountType === "percent" && d > MAX_DISCOUNT_PERCENT) {
+    if (type === "percent" && d > MAX_DISCOUNT_PERCENT) {
       return `Item ${i + 1}: percentage discount cannot exceed ${MAX_DISCOUNT_PERCENT}%`;
     }
   }
@@ -123,8 +127,9 @@ export function computeSaleTotals(
         : product.sellingPrice;
 
     const gross = round2(basePrice * item.quantity);
+    const lineDiscountType = item.unitDiscountType ?? discountType;
     const manualDiscount =
-      discountType === "percent"
+      lineDiscountType === "percent"
         ? round2((gross * Math.min(item.unitDiscount, MAX_DISCOUNT_PERCENT)) / 100)
         : round2(Math.min(item.unitDiscount, gross));
     // Automatic offer discount is always a percentage of the line value and is

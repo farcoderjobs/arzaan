@@ -29,6 +29,7 @@ function documentTargets(offer: Record<string, unknown>): OfferCandidate | null 
     id: String(offer._id),
     name: String(offer.name ?? ""),
     percentage,
+    allProducts: offer.allProducts === true,
     productIds: ((offer.productIds ?? []) as unknown[]).map(String),
     categoryIds: ((offer.categoryIds ?? []) as unknown[]).map(String),
     departmentIds: ((offer.departmentIds ?? []) as unknown[]).map(String),
@@ -54,7 +55,7 @@ export async function resolveOfferDiscountsForProducts(
     status: "active",
     startDate: { $lte: now },
     endDate: { $gte: now },
-  }).select("name percentage productIds categoryIds departmentIds");
+  }).select("name percentage allProducts productIds categoryIds departmentIds");
 
   const offers = (await (session ? offerQuery.session(session) : offerQuery).lean()) as unknown as Array<
     Record<string, unknown>

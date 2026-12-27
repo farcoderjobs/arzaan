@@ -7,7 +7,7 @@ import { round2 } from "@/lib/commerce";
  * payroll run and the tests all apply exactly the same arithmetic:
  *
  *  Customer bonus
- *   - rate = the customer's own percentage, else the shop default;
+ *   - rate = the single shop-wide percentage configured in Settings;
  *   - only eligible merchandise earns (category exclusions, wholesale/direct
  *     opt-in, minimum purchase value);
  *   - the redemption cap is the lowest of: available balance, the configured
@@ -73,13 +73,11 @@ export function normalizeMethods(value: string | string[] | null | undefined): s
   return [...new Set(list.map((m) => m.trim().toLowerCase()).filter(Boolean))];
 }
 
-/** Customer rate: their own percentage wins, else the shop default. */
+/** Customer rate: the global Settings percentage applies to every customer. */
 export function resolveCustomerBonusPercent(
-  customerPercent: number | null | undefined,
+  _customerPercent: number | null | undefined,
   defaultPercent: number
 ): number {
-  const own = Number(customerPercent ?? 0);
-  if (Number.isFinite(own) && own > 0) return Math.min(100, own);
   const fallback = Number(defaultPercent ?? 0);
   return Number.isFinite(fallback) && fallback > 0 ? Math.min(100, fallback) : 0;
 }

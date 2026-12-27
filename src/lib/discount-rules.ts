@@ -12,6 +12,8 @@
  */
 
 export type OfferTargets = {
+  /** True when the offer applies to every product in the catalog. */
+  allProducts?: boolean;
   productIds: string[];
   categoryIds: string[];
   departmentIds: string[];
@@ -31,6 +33,7 @@ export type ProductTarget = {
 
 /** True when at least one selected target contains the product. */
 export function offerMatchesProduct(offer: OfferCandidate, product: ProductTarget): boolean {
+  if (offer.allProducts) return true;
   if (offer.productIds.length === 0 && offer.categoryIds.length === 0 && offer.departmentIds.length === 0) {
     return false;
   }

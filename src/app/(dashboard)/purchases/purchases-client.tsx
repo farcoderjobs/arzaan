@@ -21,6 +21,7 @@ interface PurchasesClientProps {
 interface Purchase {
   _id: string;
   purchaseNumber: string;
+  invoiceNumber?: string;
   supplierId: { _id: string; name: string } | null;
   purchaseSource?: "import" | "local";
   /** Where the received stock landed: the shop or a warehouse. */
@@ -41,7 +42,7 @@ interface Purchase {
   paymentMethod: string;
   note: string;
   createdAt: string;
-  items: Array<{ productId: string; name: string; sku: string; quantity: number; purchasePrice: number; subtotal: number; barcode?: string; flavour?: string }>;
+  items: Array<{ productId: string; name: string; sku: string; quantity: number; purchasePrice: number; sellingPrice?: number; subtotal: number; barcode?: string; flavour?: string }>;
 }
 
 const STATUS_OPTIONS = [
@@ -67,6 +68,8 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
     productQuery: string;
     quantity: number;
     purchasePrice: string;
+    /** New product selling price applied when this purchase is saved. */
+    sellingPrice: string;
     discount: number;
     tax: number;
     expirationDate: string;
@@ -81,6 +84,7 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
     productQuery: "",
     quantity: 1,
     purchasePrice: "",
+    sellingPrice: "",
     discount: 0,
     tax: 0,
     expirationDate: "",
@@ -91,6 +95,7 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
 
   const [form, setForm] = useState<{
     supplierId: string;
+    invoiceNumber: string;
     items: PurchaseLine[];
     discount: number;
     tax: number;
@@ -102,6 +107,7 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
     warehouseId: string;
   }>({
     supplierId: "",
+    invoiceNumber: "",
     items: [emptyLine()],
     discount: 0,
     tax: 0,
@@ -118,6 +124,9 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
   const [suppliers, setSuppliers] = useState<Array<{ _id: string; name: string }>>([]);
   const [warehouses, setWarehouses] = useState<Array<{ _id: string; name: string }>>([]);
   const [detailModalOpen, setDetailModalOpen] = useState(false);
+  // Per-line "Change product price" modal during purchasing.
+  const [priceEditIndex, setPriceEditIndex] = useState<number | null>(null);
+  const [priceDraft, setPriceDraft] = useState({ purchasePrice: "", sellingPrice: "" });
 
   // Print barcode (Purchases module)
   const [printOpen, setPrintOpen] = useState(false);
@@ -211,6 +220,7 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
     setModalMode("create");
     setForm({
       supplierId: "",
+      invoiceNumber: "",
       items: [emptyLine()],
       discount: 0,
       tax: 0,
@@ -252,6 +262,34 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
     setForm({ ...form, items });
   };
 
+  const openPriceModal = (index: number) => {
+    const line = form.items[index];
+    setPriceEditIndex(index);
+    setPriceDraft({ purchasePrice: line.purchasePrice, sellingPrice: line.sellingPrice });
+  };
+
+  const savePriceModal = () => {
+    if (priceEditIndex === null) return;
+    const purchasePrice = Number(priceDraft.purchasePrice);
+    const sellingPrice = Number(priceDraft.sellingPrice);
+    if (!Number.isFinite(purchasePrice) || purchasePrice < 0) {
+      error("Invalid price", "Purchase price cannot be negative");
+      return;
+    }
+    if (!Number.isFinite(sellingPrice) || sellingPrice < 0) {
+      error("Invalid price", "Selling price cannot be negative");
+      return;
+    }
+    const items = [...form.items];
+    items[priceEditIndex] = {
+      ...items[priceEditIndex],
+      purchasePrice: String(purchasePrice),
+      sellingPrice: String(sellingPrice),
+    };
+    setForm({ ...form, items });
+    setPriceEditIndex(null);
+  };
+
   const calculateTotal = () => {
     let subtotal = 0;
     for (const item of form.items) {
@@ -276,6 +314,7 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
       const item = form.items[i];
       if (!item.productId) errs[`item_${i}_productId`] = "Product is required";
       if (!item.purchasePrice || isNaN(Number(item.purchasePrice))) errs[`item_${i}_purchasePrice`] = "Price is required";
+      if (item.sellingPrice && isNaN(Number(item.sellingPrice))) errs[`item_${i}_sellingPrice`] = "Invalid price";
     }
     setErrors(errs);
     return Object.keys(errs).length === 0;
@@ -289,12 +328,14 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
       const payload = {
         action: "create",
         supplierId: form.supplierId,
+        invoiceNumber: form.invoiceNumber.trim(),
         locationType: form.locationType,
         warehouseId: form.locationType === "warehouse" ? form.warehouseId : null,
         items: form.items.map((i) => ({
           productId: i.productId,
           quantity: Number(i.quantity),
           purchasePrice: Number(i.purchasePrice),
+          sellingPrice: i.sellingPrice ? Number(i.sellingPrice) : 0,
           discount: Number(i.discount) || 0,
           tax: Number(i.tax) || 0,
           expirationDate: i.expirationDate || null,
@@ -402,6 +443,13 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
         <button onClick={(e) => { e.stopPropagation(); openView(row); }} className="font-mono text-sm text-blue-600 hover:underline">
           {row.purchaseNumber}
         </button>
+      ),
+    },
+    {
+      key: "invoiceNumber",
+      header: "Invoice #",
+      render: (row: Purchase) => (
+        <span className="font-mono text-sm text-slate-600">{row.invoiceNumber || "—"}</span>
       ),
     },
     {
@@ -577,14 +625,23 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
         }
       >
         <div className="space-y-4">
-          <FormField label="Supplier" required error={errors.supplierId}>
-            <Select
-              value={form.supplierId}
-              onChange={(v) => setForm({ ...form, supplierId: v })}
-              options={suppliers.map((s) => ({ value: s._id, label: s.name }))}
-              placeholder="Select supplier"
-            />
-          </FormField>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <FormField label="Supplier" required error={errors.supplierId}>
+              <Select
+                value={form.supplierId}
+                onChange={(v) => setForm({ ...form, supplierId: v })}
+                options={suppliers.map((s) => ({ value: s._id, label: s.name }))}
+                placeholder="Select supplier"
+              />
+            </FormField>
+            <FormField label="Invoice No" hint="Supplier bill / invoice number (optional)">
+              <Input
+                value={form.invoiceNumber}
+                onChange={(e) => setForm({ ...form, invoiceNumber: e.target.value })}
+                placeholder="e.g. SUP-INV-1024"
+              />
+            </FormField>
+          </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
             <FormField
@@ -663,6 +720,7 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
                           productId: product._id,
                           productQuery: `${product.name} (${product.sku})`,
                           purchasePrice: rows[i].purchasePrice || String(product.costPrice ?? ""),
+                          sellingPrice: rows[i].sellingPrice || String(product.sellingPrice ?? ""),
                         };
                         setForm({ ...form, items: rows });
                         setErrors((prev) => {
@@ -690,6 +748,17 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
                     placeholder="Unit cost"
                     className="w-28"
                   />
+                  {item.productId && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => openPriceModal(i)}
+                      title="Change purchase and selling price for this product"
+                    >
+                      Price · Sell {money(Number(item.sellingPrice) || 0)}
+                    </Button>
+                  )}
                   <Button variant="ghost" size="sm" onClick={() => removeItem(i)} className="text-red-500">✕</Button>
                 </div>
                 <div className="flex flex-wrap items-end gap-2">
@@ -783,6 +852,46 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
         </div>
       </Modal>
 
+      {/* Change product price while purchasing */}
+      <Modal
+        open={priceEditIndex !== null}
+        onClose={() => setPriceEditIndex(null)}
+        title="Change Product Price"
+        size="sm"
+        footer={[
+          <Button key="cancel" variant="secondary" onClick={() => setPriceEditIndex(null)}>Cancel</Button>,
+          <Button key="save" onClick={savePriceModal}>Save Price</Button>,
+        ]}
+      >
+        {priceEditIndex !== null && form.items[priceEditIndex] && (
+          <div className="space-y-4">
+            <p className="text-sm text-slate-600">
+              Product: <span className="font-medium text-slate-900">{form.items[priceEditIndex].productQuery || "Selected product"}</span>
+            </p>
+            <FormField label="Purchase price (cost)">
+              <Input
+                type="number"
+                min="0"
+                step="0.01"
+                value={priceDraft.purchasePrice}
+                onChange={(e) => setPriceDraft({ ...priceDraft, purchasePrice: e.target.value })}
+                placeholder="0.00"
+              />
+            </FormField>
+            <FormField label="Selling price" hint="This updates the product's selling price when the purchase is saved">
+              <Input
+                type="number"
+                min="0"
+                step="0.01"
+                value={priceDraft.sellingPrice}
+                onChange={(e) => setPriceDraft({ ...priceDraft, sellingPrice: e.target.value })}
+                placeholder="0.00"
+              />
+            </FormField>
+          </div>
+        )}
+      </Modal>
+
       {/* View purchase modal */}
       <Modal
         open={detailModalOpen}
@@ -802,6 +911,9 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
               <div>
                 <p className="text-sm text-slate-500">Supplier</p>
                 <p className="font-medium text-slate-900">{selectedPurchase.supplierId?.name ?? "—"}</p>
+                {selectedPurchase.invoiceNumber && (
+                  <p className="mt-1 text-xs text-slate-500">Invoice #: <span className="font-mono">{selectedPurchase.invoiceNumber}</span></p>
+                )}
                 <p className="mt-1 text-xs text-slate-500">
                   Department: {selectedPurchase.departmentName || "Shop"}
                 </p>
@@ -832,6 +944,7 @@ export function PurchasesClient({ user, canCreate, canCancel }: PurchasesClientP
                     <div className="text-right">
                       <p className="text-sm text-slate-600">
                         {item.quantity} × {money(Number(item.purchasePrice))}
+                        {item.sellingPrice ? ` · Sell ${money(Number(item.sellingPrice))}` : ""}
                         {item.flavour ? ` · ${item.flavour}` : ""}
                         {item.barcode ? ` · ${item.barcode}` : ""}
                       </p>

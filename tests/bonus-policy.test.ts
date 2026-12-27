@@ -40,8 +40,8 @@ const employeePolicy = (over: Partial<EmployeeBenefitPolicy> = {}): EmployeeBene
 });
 
 describe("customer bonus earning", () => {
-  it("uses the customer's own rate, else the shop default", () => {
-    expect(resolveCustomerBonusPercent(5, 2)).toBe(5);
+  it("uses the single shop-wide rate from Settings, ignoring per-customer rates", () => {
+    expect(resolveCustomerBonusPercent(5, 2)).toBe(2);
     expect(resolveCustomerBonusPercent(null, 2)).toBe(2);
     expect(resolveCustomerBonusPercent(0, 2)).toBe(2);
     expect(resolveCustomerBonusPercent(null, 0)).toBe(0);
@@ -59,7 +59,7 @@ describe("customer bonus earning", () => {
     expect(result.reason).toBeNull();
   });
 
-  it("earns on the net value after line discounts", () => {
+  it("earns on the net value after line discounts at the shop-wide rate", () => {
     const result = computeCustomerBonus({
       customerBonusPercent: 10,
       lines: [line({ subtotal: 1000, discount: 200 })],
@@ -68,7 +68,7 @@ describe("customer bonus earning", () => {
       policy: bonusPolicy(),
     });
     expect(result.eligibleBase).toBe(800);
-    expect(result.earned).toBe(80);
+    expect(result.earned).toBe(16);
   });
 
   it("excludes wholesale, direct and excluded-category lines when the policy says so", () => {

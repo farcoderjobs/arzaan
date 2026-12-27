@@ -18,6 +18,8 @@ export default async function PosPage() {
       bonusRedemptionEnabled={settings.bonusRedemptionEnabled}
       bonusMaxRedeemPercent={settings.bonusMaxRedeemPercent}
       bonusMinRedeemBalance={settings.bonusMinRedeemBalance}
+      customerBonusPercent={settings.customerBonusDefaultPercent}
+      customerBonusEnabled={settings.customerBonusEnabled}
       canEmployeePurchase={
         user.permissions.includes("employee_purchases.process") &&
         user.permissions.includes("employee_purchases.apply_benefit")
