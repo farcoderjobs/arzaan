@@ -124,6 +124,31 @@ async function resolveDepartment(name: string, cache: Map<string, mongoose.Types
   return id;
 }
 
+const PURCHASE_SOURCES = ["local", "import"];
+
+function templateRows(departmentName: string): (string | number)[][] {
+  const header = [...TEMPLATE_HEADERS];
+  const sample: Record<string, string | number> = {
+    Name: "Sample Product",
+    SKU: "SAMPLE-001",
+    Barcode: "",
+    "Barcode Label": "",
+    Category: "General",
+    Brand: "Sample Brand",
+    Department: departmentName,
+    "Purchase Price": 100,
+    "Selling Price": 150,
+    "Wholesale Price": 130,
+    "Tax %": 0,
+    "Discount %": 0,
+    "Minimum Stock": 5,
+    Description: "Example row. Delete it before import if not needed.",
+    "Purchase Source": "local",
+    "Add to Online": "No",
+  };
+  return [header, header.map((key) => sample[key] ?? "")];
+}
+
 /** GET /api/products/import?template=1 downloads the Excel template. */
 export async function GET(req: NextRequest) {
   try {
@@ -138,7 +163,22 @@ export async function GET(req: NextRequest) {
       return NextResponse.json(badRequest("Use ?template=1 to download the template"), { status: 400 });
     }
 
-    const file = buildXlsx([TEMPLATE_HEADERS], "Products");
+    // Dropdown values come from the database (active departments) and the
+    // supported purchase sources.
+    const departments = await Department.find({ status: "active" })
+      .sort({ name: 1 })
+      .select("name")
+      .lean();
+    const departmentNames = [
+      ...new Set(departments.map((d) => String(d.name ?? "").trim()).filter(Boolean)),
+    ];
+
+    const header = TEMPLATE_HEADERS;
+    const rows = templateRows(departmentNames[0] ?? "");
+    const file = buildXlsx(rows, "Products", [
+      { column: header.indexOf("Department"), values: departmentNames },
+      { column: header.indexOf("Purchase Source"), values: PURCHASE_SOURCES },
+    ]);
     return new NextResponse(file as unknown as BodyInit, {
       status: 200,
       headers: {

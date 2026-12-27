@@ -2,7 +2,8 @@ import zlib from "zlib";
 
 /**
  * Minimal Excel/CSV helpers with no external dependency.
- *  - buildXlsx(): creates a real .xlsx workbook (one sheet) for templates.
+ *  - buildXlsx(): creates a real .xlsx workbook for templates, optionally with
+ *    dropdown (data validation) lists stored on a hidden "Lists" sheet.
  *  - parseSpreadsheet(): reads CSV, .xlsx (stored/deflated zip) or SpreadsheetML XML.
  */
 
@@ -125,25 +126,69 @@ function writeZip(entries: ZipEntry[]): Buffer {
   return Buffer.concat([...chunks, centralBuf, eocd]);
 }
 
+/** A dropdown column: values are written to the hidden Lists sheet. */
+export type XlsxDropdown = {
+  /** Zero-based column index that gets the dropdown (0 = A). */
+  column: number;
+  /** Choices shown in the dropdown (empty values are ignored). */
+  values: string[];
+  /** First data row that accepts a choice (1-based, default 2). */
+  fromRow?: number;
+  /** Last data row that accepts a choice (1-based, default 1000). */
+  toRow?: number;
+};
+
+function cellXml(value: CellValue, ref: string): string {
+  if (value === null || value === undefined || value === "") {
+    return `<c r="${ref}"/>`;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return `<c r="${ref}"><v>${value}</v></c>`;
+  }
+  return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEscape(String(value))}</t></is></c>`;
+}
+
 /** Builds a one-sheet .xlsx file from rows (header row first). */
-export function buildXlsx(rows: CellValue[][], sheetName = "Products"): Buffer {
+export function buildXlsx(rows: CellValue[][], sheetName = "Products", dropdowns: XlsxDropdown[] = []): Buffer {
+  const activeDropdowns = dropdowns
+    .map((d) => ({
+      ...d,
+      values: [...new Set(d.values.map((v) => String(v).trim()).filter(Boolean))],
+    }))
+    .filter((d) => d.values.length > 0);
+
   const sheetRows = rows
     .map((row, r) => {
-      const cells = row
-        .map((value, c) => {
-          const ref = `${columnName(c)}${r + 1}`;
-          if (value === null || value === undefined || value === "") {
-            return `<c r="${ref}"/>`;
-          }
-          if (typeof value === "number" && Number.isFinite(value)) {
-            return `<c r="${ref}"><v>${value}</v></c>`;
-          }
-          return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEscape(String(value))}</t></is></c>`;
-        })
-        .join("");
+      const cells = row.map((value, c) => cellXml(value, `${columnName(c)}${r + 1}`)).join("");
       return `<row r="${r + 1}">${cells}</row>`;
     })
     .join("");
+
+  // Dropdown lists live on a hidden "Lists" sheet: one list per column.
+  const listSheetRows = activeDropdowns.length
+    ? [
+        `<row r="1">${activeDropdowns.map((_, c) => cellXml("Choices", `${columnName(c)}1`)).join("")}</row>`,
+        ...Array.from({ length: Math.max(...activeDropdowns.map((d) => d.values.length)) }, (_, r) =>
+          `<row r="${r + 2}">${activeDropdowns
+            .map((d, c) => (d.values[r] === undefined ? "" : cellXml(d.values[r], `${columnName(c)}${r + 2}`)))
+            .join("")}</row>`
+        ),
+      ].join("")
+    : "";
+
+  const dataValidations = activeDropdowns.length
+    ? `<dataValidations count="${activeDropdowns.length}">${activeDropdowns
+        .map((d, c) => {
+          const letter = columnName(c);
+          const sqref = `${columnName(d.column)}${d.fromRow ?? 2}:${columnName(d.column)}${d.toRow ?? 1000}`;
+          return (
+            `<dataValidation type="list" allowBlank="1" showDropDown="0" showErrorMessage="1" ` +
+            `errorTitle="Invalid value" error="Choose a value from the list." sqref="${sqref}">` +
+            `<formula1>Lists!$${letter}$2:$${letter}$${d.values.length + 1}</formula1></dataValidation>`
+          );
+        })
+        .join("")}</dataValidations>`
+    : "";
 
   const files: ZipEntry[] = [
     {
@@ -155,6 +200,9 @@ export function buildXlsx(rows: CellValue[][], sheetName = "Products"): Buffer {
           `<Default Extension="xml" ContentType="application/xml"/>` +
           `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
           `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
+          (activeDropdowns.length
+            ? `<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+            : "") +
           `</Types>`,
         "utf8"
       ),
@@ -174,7 +222,9 @@ export function buildXlsx(rows: CellValue[][], sheetName = "Products"): Buffer {
       data: Buffer.from(
         `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
           `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
-          `<sheets><sheet name="${xmlEscape(sheetName)}" sheetId="1" r:id="rId1"/></sheets>` +
+          `<sheets><sheet name="${xmlEscape(sheetName)}" sheetId="1" r:id="rId1"/>` +
+          (activeDropdowns.length ? `<sheet name="Lists" sheetId="2" state="hidden" r:id="rId2"/>` : "") +
+          `</sheets>` +
           `</workbook>`,
         "utf8"
       ),
@@ -185,6 +235,9 @@ export function buildXlsx(rows: CellValue[][], sheetName = "Products"): Buffer {
         `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
           `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
           `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
+          (activeDropdowns.length
+            ? `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>`
+            : "") +
           `</Relationships>`,
         "utf8"
       ),
@@ -193,10 +246,22 @@ export function buildXlsx(rows: CellValue[][], sheetName = "Products"): Buffer {
       name: "xl/worksheets/sheet1.xml",
       data: Buffer.from(
         `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-          `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${sheetRows}</sheetData></worksheet>`,
+          `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${sheetRows}</sheetData>${dataValidations}</worksheet>`,
         "utf8"
       ),
     },
+    ...(activeDropdowns.length
+      ? [
+          {
+            name: "xl/worksheets/sheet2.xml",
+            data: Buffer.from(
+              `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+                `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${listSheetRows}</sheetData></worksheet>`,
+              "utf8"
+            ),
+          },
+        ]
+      : []),
   ];
 
   return writeZip(files);
