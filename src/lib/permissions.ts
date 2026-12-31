@@ -35,6 +35,8 @@ export const PERMISSIONS = {
     cancel: "sales.cancel",
     refund: "sales.refund",
     discount: "sales.discount",
+    approveDiscount: "sales.approve_discount",
+    sellBelowCost: "sales.sell_below_cost",
     wholesale: "sales.wholesale",
     overrideExpired: "sales.override_expired",
   },

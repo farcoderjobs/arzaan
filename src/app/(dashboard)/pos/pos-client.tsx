@@ -11,6 +11,8 @@ import { Search, Plus, Minus, Trash, X } from "@/components/ui/icons";
 import { getDeviceId, newClientTransactionId } from "@/lib/sync/client-ids";
 import { useSyncStatus } from "@/lib/sync/use-sync-status";
 import { BarcodePrintSheet, BarcodeSvg, LABEL_SIZES, type LabelSize } from "@/components/barcode-label";
+import { checkLinesBelowCost, isBelowCost } from "@/lib/price-floor";
+import type { DiscountApprovalDto } from "@/lib/discount-approval";
 
 interface PosClientProps {
   canViewSales: boolean;
@@ -40,6 +42,8 @@ interface PosClientProps {
   employeeDeductionMode: "payroll" | "immediate";
   /** Whether this user may sell expired stock (sales.override_expired). */
   canOverrideExpired: boolean;
+  /** Whether this user may sell products below their cost price. */
+  canSellBelowCost: boolean;
   /** Print the receipt automatically as soon as a sale completes. */
   autoPrint: boolean;
   /** Cashier name (shown on receipts). */
@@ -69,6 +73,8 @@ interface PosProduct {
   /** Persisted wholesale price (products API exposes it as wholesalePrice). */
   discountPrice: number;
   wholesalePrice?: number;
+  /** Purchase/cost rate used for the below-cost warning. */
+  costPrice?: number;
   taxRate: number;
   currentStock: number;
   categoryId?: { _id: string; name: string } | null;
@@ -108,6 +114,8 @@ interface CartItem {
   /** Direct-sale lines never affect stock (bought in the market). */
   itemType?: "inventory" | "direct";
   unitCost?: number;
+  /** Purchase/cost rate snapshot for the below-cost check. */
+  costPrice?: number;
 }
 
 interface PosCustomer {
@@ -200,7 +208,20 @@ function computeTotals(items: CartItem[], saleDiscount: number, discountType: "a
   let subtotal = 0;
   let tax = 0;
   let lineDiscountTotal = 0;
-  const lines = items.map((item) => {
+  // Below-cost check mirrors the server price floor (line + offer + sale discount).
+  const priceCheck = checkLinesBelowCost(
+    items.map((item) => ({
+      quantity: item.quantity,
+      unitPrice: item.unitPrice,
+      costPrice: item.costPrice ?? item.unitCost ?? 0,
+      unitDiscount: item.unitDiscount,
+      unitDiscountType: item.unitDiscountType,
+      offerPercent: item.offerPercent ?? 0,
+    })),
+    saleDiscount,
+    discountType
+  );
+  const lines = items.map((item, index) => {
     const gross = round2(item.unitPrice * item.quantity);
     const lineDiscountType = item.unitDiscountType ?? "amount";
     const manualDiscount =
@@ -218,7 +239,17 @@ function computeTotals(items: CartItem[], saleDiscount: number, discountType: "a
     subtotal = round2(subtotal + gross);
     tax = round2(tax + lineTax);
     lineDiscountTotal = round2(lineDiscountTotal + discount);
-    return { ...item, lineDiscount: discount, lineTax, lineTotal: round2(net + lineTax) };
+    const check = priceCheck.lines[index];
+    return {
+      ...item,
+      lineDiscount: discount,
+      lineTax,
+      lineTotal: round2(net + lineTax),
+      netUnitPrice: check?.netUnitPrice ?? 0,
+      netCostPrice: check?.costPrice ?? 0,
+      lossPerUnit: check?.lossPerUnit ?? 0,
+      belowCost: check?.belowCost ?? false,
+    };
   });
   // Sale-level discount applies to the post-line-discount base (mirrors
   // computeSaleTotals in src/lib/commerce.ts).
@@ -230,7 +261,7 @@ function computeTotals(items: CartItem[], saleDiscount: number, discountType: "a
   // Stored discount includes line discounts so total === subtotal - discount + tax.
   const discountAmount = round2(saleDiscountAmount + lineDiscountTotal);
   const total = round2(subtotal - discountAmount + tax);
-  return { lines, subtotal, discountAmount, tax, total };
+  return { lines, subtotal, discountAmount, tax, total, lossTotal: priceCheck.lossTotal };
 }
 
 function wholesalePriceOf(p: PosProduct): number {
@@ -301,6 +332,7 @@ export function PosClient({
   employeeCreditAllowed,
   employeeDeductionMode,
   canOverrideExpired,
+  canSellBelowCost,
   autoPrint,
   userName,
   storeName,
@@ -463,6 +495,15 @@ export function PosClient({
   const [heldModalOpen, setHeldModalOpen] = useState(false);
   const [heldSales, setHeldSales] = useState<HeldSale[]>([]);
 
+  // Discount approval: send the cart to admin and receive it back approved.
+  const [approvalId, setApprovalId] = useState<string | null>(null);
+  const [requestModalOpen, setRequestModalOpen] = useState(false);
+  const [requestDiscount, setRequestDiscount] = useState("");
+  const [requestDiscountType, setRequestDiscountType] = useState<"amount" | "percent">("amount");
+  const [requestReason, setRequestReason] = useState("");
+  const [requestBusy, setRequestBusy] = useState(false);
+  const [pendingApprovalId, setPendingApprovalId] = useState<string | null>(null);
+
   const searchRef = useRef<HTMLInputElement>(null);
   const scannerBuffer = useRef("");
   const scannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -471,6 +512,7 @@ export function PosClient({
     () => computeTotals(cart, Number(saleDiscount) || 0, discountType),
     [cart, saleDiscount, discountType]
   );
+  const belowCostLines = useMemo(() => totals.lines.filter((line) => line.belowCost), [totals]);
 
   const totalPaid = useMemo(() => payments.reduce((s, p) => s + p.amount, 0), [payments]);
 
@@ -650,6 +692,7 @@ export function PosClient({
         maxStock: 999999,
         itemType: "direct",
         unitCost: cost,
+        costPrice: cost,
       },
     ]);
     setDirectForm({ description: "", quantity: "1", cost: "", price: "", tax: "0" });
@@ -723,6 +766,7 @@ export function PosClient({
           offerName: product.offerName ?? "",
           taxRate: product.taxRate ?? 0,
           maxStock: product.currentStock,
+          costPrice: product.costPrice ?? 0,
         },
       ];
     });
@@ -788,6 +832,7 @@ export function PosClient({
     setGiveBonus(true);
     setEmployeeMode(false);
     setEmployee(null);
+    setApprovalId(null);
   };
 
   // ---------- Barcode scanner ----------
@@ -1100,7 +1145,29 @@ export function PosClient({
         error("Payment error", err);
         return;
       }
+      // Price floor: below-cost sales need the permission or an admin-approved
+      // discount request (the server enforces the same rule).
+      const priceCheck = checkLinesBelowCost(
+        cart.map((i) => ({
+          quantity: i.quantity,
+          unitPrice: i.unitPrice,
+          costPrice: i.costPrice ?? i.unitCost ?? 0,
+          unitDiscount: i.unitDiscount,
+          unitDiscountType: i.unitDiscountType,
+          offerPercent: i.offerPercent ?? 0,
+        })),
+        Number(saleDiscount) || 0,
+        discountType
+      );
+      if (priceCheck.belowCost && !canSellBelowCost && !approvalId) {
+        error(
+          "Below cost",
+          "Selling below cost is not allowed. Send the session to admin for approval."
+        );
+        return;
+      }
     }
+    const discountsAllowed = canDiscount || Boolean(approvalId);
     setSubmitting(true);
     // Idempotency key generated for EVERY sale: if this request's response is
     // lost, resending the same payload can never double-create the sale (the
@@ -1120,8 +1187,8 @@ export function PosClient({
           items: inventoryLines.map((i) => ({
             productId: i.productId,
             quantity: i.quantity,
-            unitDiscount: canDiscount ? i.unitDiscount : 0,
-            unitDiscountType: canDiscount ? i.unitDiscountType : "amount",
+            unitDiscount: discountsAllowed ? i.unitDiscount : 0,
+            unitDiscountType: discountsAllowed ? i.unitDiscountType : "amount",
             pricingMode: i.pricingMode ?? "retail",
             barcode: i.barcode ?? "",
             flavour: i.flavour ?? "",
@@ -1133,9 +1200,10 @@ export function PosClient({
             unitCost: i.unitCost ?? 0,
             taxRate: i.taxRate,
           })),
-          discount: canDiscount ? Number(saleDiscount) || 0 : 0,
+          discount: discountsAllowed ? Number(saleDiscount) || 0 : 0,
           discountType,
           pricingMode,
+          discountApprovalId: approvalId ?? undefined,
           grantBonus: employeeMode ? false : giveBonus && customerBonusEnabled && customerBonusPercent > 0,
           // Zero tenders are omitted: an employee purchase may go fully on account.
           payments:
@@ -1224,6 +1292,189 @@ export function PosClient({
     await completeSale("held");
   };
 
+  // ---------- Discount approval (POS → admin → POS) ----------
+  /** Rebuilds the cart frozen in a discount request, optionally applying the approved discount. */
+  const restoreApprovalCart = (req: DiscountApprovalDto, applyDiscount: boolean) => {
+    const restored: CartItem[] = req.items.map((item, index) => {
+      if (item.itemType === "direct") {
+        const directKey = `direct:${newClientTransactionId()}`;
+        return {
+          lineKey: directKey,
+          productId: directKey,
+          name: item.name,
+          sku: item.sku || "DIRECT",
+          unitPrice: item.unitPrice,
+          quantity: item.quantity,
+          unitDiscount: applyDiscount ? item.unitDiscount : 0,
+          unitDiscountType: item.unitDiscountType,
+          taxRate: item.taxRate,
+          maxStock: 999999,
+          itemType: "direct" as const,
+          unitCost: item.costPrice,
+          costPrice: item.costPrice,
+        };
+      }
+      return {
+        lineKey: `${saleLineKey(item.productId ?? `line-${index}`, item.barcode)}`,
+        productId: item.productId ?? `line-${index}`,
+        barcode: item.barcode,
+        flavour: item.flavour,
+        name: item.name,
+        sku: item.sku,
+        unitPrice: item.unitPrice,
+        retailPrice: item.retailPrice || item.unitPrice,
+        wholesalePrice: item.wholesalePrice,
+        pricingMode: item.pricingMode,
+        quantity: item.quantity,
+        unitDiscount: applyDiscount ? item.unitDiscount : 0,
+        unitDiscountType: item.unitDiscountType,
+        offerPercent: item.offerPercent,
+        offerName: item.offerName,
+        taxRate: item.taxRate,
+        maxStock: Math.max(item.quantity, 1),
+        costPrice: item.costPrice,
+      };
+    });
+    setCart(restored);
+    setPricingMode(req.pricingMode);
+    setCustomer(
+      req.customerId ? { _id: req.customerId, name: req.customerName ?? "", phone: "", balance: 0 } : null
+    );
+    if (applyDiscount) {
+      setSaleDiscount(String(req.approvedDiscount ?? req.requestedDiscount));
+      setDiscountType(req.approvedDiscountType ?? req.requestedDiscountType);
+      setApprovalId(req._id);
+    } else {
+      setSaleDiscount("0");
+      setDiscountType("amount");
+      setApprovalId(null);
+    }
+    setSaleNote(req.note ?? "");
+  };
+
+  const openRequestModal = () => {
+    if (cart.length === 0) {
+      warning("Cart is empty", "Add products before sending the session to admin");
+      return;
+    }
+    setRequestDiscount(saleDiscount && saleDiscount !== "0" ? saleDiscount : "");
+    setRequestDiscountType(discountType);
+    setRequestReason("");
+    setRequestModalOpen(true);
+  };
+
+  const sendToAdmin = async () => {
+    if (cart.length === 0) return;
+    const discountValue = Number(requestDiscount) || 0;
+    if (discountValue <= 0) {
+      warning("Discount required", "Enter the discount you want to ask for");
+      return;
+    }
+    if (requestDiscountType === "percent" && discountValue > 100) {
+      warning("Invalid discount", "A percentage discount cannot exceed 100%");
+      return;
+    }
+    setRequestBusy(true);
+    try {
+      const res = await fetch("/api/pos/discount-requests", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          customerId: employeeMode ? null : customer?._id ?? null,
+          customerName: employeeMode ? null : customer?.name ?? null,
+          pricingMode,
+          note: saleNote,
+          reason: requestReason.trim(),
+          discount: discountValue,
+          discountType: requestDiscountType,
+          items: cart.map((i) => ({
+            productId: i.itemType === "direct" ? null : i.productId,
+            itemType: i.itemType === "direct" ? "direct" : "inventory",
+            name: i.name,
+            sku: i.sku,
+            quantity: i.quantity,
+            unitPrice: i.unitPrice,
+            retailPrice: i.retailPrice ?? i.unitPrice,
+            wholesalePrice: i.wholesalePrice ?? 0,
+            costPrice: i.costPrice ?? i.unitCost ?? 0,
+            taxRate: i.taxRate,
+            pricingMode: i.pricingMode ?? "retail",
+            unitDiscount: i.unitDiscount,
+            unitDiscountType: i.unitDiscountType,
+            barcode: i.barcode ?? "",
+            flavour: i.flavour ?? "",
+            offerPercent: i.offerPercent ?? 0,
+            offerName: i.offerName ?? "",
+          })),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        error("Request failed", apiErrorMessage(data, "Could not send the session to admin"));
+        return;
+      }
+      const request = data.data.request as DiscountApprovalDto;
+      setPendingApprovalId(request._id);
+      setRequestModalOpen(false);
+      setRequestDiscount("");
+      setRequestReason("");
+      clearCart();
+      success("Sent to admin", "The session waits for approval. It returns here when approved.");
+    } catch {
+      error("Not sent", "Could not reach the local server on this computer");
+    } finally {
+      setRequestBusy(false);
+    }
+  };
+
+  // Poll the decision while a request is waiting; bring the cart back when decided.
+  useEffect(() => {
+    if (!pendingApprovalId) return;
+    let cancelled = false;
+    const check = async () => {
+      try {
+        const res = await fetch("/api/pos/discount-requests?scope=mine", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        const request = ((data.requests ?? []) as DiscountApprovalDto[]).find(
+          (r) => r._id === pendingApprovalId
+        );
+        if (!request || cancelled) return;
+        if (request.status === "approved") {
+          setPendingApprovalId(null);
+          restoreApprovalCart(request, true);
+          const discountLabel =
+            (request.approvedDiscountType ?? request.requestedDiscountType) === "percent"
+              ? `${request.approvedDiscount ?? request.requestedDiscount}%`
+              : money(request.approvedDiscount ?? request.requestedDiscount);
+          success(
+            "Discount approved",
+            `${request.decidedByName || "Admin"} approved ${discountLabel}. The session is back at the till.`
+          );
+        } else if (request.status === "rejected" || request.status === "expired") {
+          setPendingApprovalId(null);
+          restoreApprovalCart(request, false);
+          warning(
+            request.status === "rejected" ? "Discount rejected" : "Request expired",
+            request.decisionNote ||
+              (request.status === "rejected"
+                ? "Admin rejected the request. The session returned without a discount."
+                : "No decision was made in time. The session returned without a discount.")
+          );
+        }
+      } catch {
+        // Keep polling: the local server may be busy or restarting.
+      }
+    };
+    void check();
+    const timer = setInterval(check, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingApprovalId]);
+
   // ---------- Held sales ----------
   const loadHeld = async () => {
     try {
@@ -1264,6 +1515,7 @@ export function PosClient({
         unitDiscountType?: "amount" | "percent";
         barcode?: string;
         flavour?: string;
+        costPrice?: number;
       }>;
 
       // Best-effort live stock refresh; cart values come from the held snapshot
@@ -1305,6 +1557,7 @@ export function PosClient({
           maxStock: Math.max(p?.currentStock ?? 0, i.quantity, 1),
           offerPercent: 0,
           offerName: "",
+          costPrice: i.costPrice ?? p?.costPrice ?? 0,
         };
       });
 
@@ -1607,6 +1860,16 @@ export function PosClient({
         </div>
       )}
 
+      {pendingApprovalId && (
+        <div
+          data-testid="discount-waiting"
+          className="flex items-center gap-2 rounded-lg border border-blue-300 bg-blue-50 px-4 py-2.5 text-sm font-medium text-blue-800"
+        >
+          <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-blue-500" />
+          Session sent to admin. Waiting for discount approval — it returns here automatically.
+        </div>
+      )}
+
       <div className="flex min-h-0 flex-1 flex-col gap-4 lg:flex-row">
         {/* Product grid */}
         <div className="min-w-0 flex-1 pb-24 lg:overflow-y-auto lg:pb-0">
@@ -1641,8 +1904,18 @@ export function PosClient({
                     <p className="truncate text-[10px] text-slate-400">{p.sku}</p>
                   </div>
                   <div className="flex w-full items-end justify-between gap-1">
-                    <span className="truncate text-sm font-semibold text-blue-700">
+                    <span
+                      className={cn(
+                        "truncate text-sm font-semibold",
+                        isBelowCost(priceFor(p, pricingMode), p.costPrice) ? "text-red-600" : "text-blue-700"
+                      )}
+                    >
                       {money(priceFor(p, pricingMode))}
+                      {isBelowCost(priceFor(p, pricingMode), p.costPrice) && (
+                        <span className="ms-1 rounded bg-red-100 px-1 py-0.5 text-[9px] font-bold uppercase text-red-700">
+                          below cost
+                        </span>
+                      )}
                       {(p.offerDiscountPercent ?? 0) > 0 && (
                         <span
                           className="ms-1 rounded bg-emerald-100 px-1 py-0.5 text-[9px] font-bold uppercase text-emerald-700"
@@ -1864,7 +2137,26 @@ export function PosClient({
                         </p>
                         <p className="text-xs text-slate-400">
                           {line.itemType === "direct" ? "No stock movement" : line.sku}
-                          {line.barcode ? ` · ${line.barcode}` : ""} · {money(line.unitPrice)}
+                          {line.barcode ? ` · ${line.barcode}` : ""} ·{" "}
+                          <span
+                            data-testid={`line-price-${line.lineKey}`}
+                            className={cn(
+                              "font-semibold",
+                              line.belowCost ? "text-red-600" : "text-slate-600"
+                            )}
+                          >
+                            {money(line.unitPrice)}
+                          </span>
+                          {line.netCostPrice > 0 && (
+                            <span className={cn("ms-1", line.belowCost ? "text-red-600" : "")}>
+                              · cost {money(line.netCostPrice)}
+                            </span>
+                          )}
+                          {line.belowCost && (
+                            <span className="ms-1 rounded bg-red-100 px-1 py-0.5 text-[10px] font-bold uppercase text-red-700">
+                              below cost
+                            </span>
+                          )}
                           {line.itemType !== "direct" && (
                             <span
                               className={cn(
@@ -1920,7 +2212,14 @@ export function PosClient({
                           </select>
                         </div>
                       )}
-                      <span className="ml-auto text-sm font-semibold text-slate-900">{money(line.lineTotal)}</span>
+                      <span
+                        className={cn(
+                          "ml-auto text-sm font-semibold",
+                          line.belowCost ? "text-red-600" : "text-slate-900"
+                        )}
+                      >
+                        {money(line.lineTotal)}
+                      </span>
                     </div>
                   </li>
                 ))}
@@ -1938,9 +2237,29 @@ export function PosClient({
             <div className="flex items-center justify-between text-slate-500">
               <span>{tr.common.subtotal}</span><span>{money(totals.subtotal)}</span>
             </div>
+            {belowCostLines.length > 0 && (
+              <div
+                data-testid="below-cost-warning"
+                className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+              >
+                <p className="font-semibold">Warning: selling below cost</p>
+                {belowCostLines.slice(0, 3).map((line) => (
+                  <p key={line.lineKey}>
+                    {line.name}: {money(line.netUnitPrice)} is below cost {money(line.netCostPrice)}
+                    {line.lossPerUnit > 0 ? ` (loss ${money(line.lossPerUnit)} each)` : ""}
+                  </p>
+                ))}
+                {belowCostLines.length > 3 && <p>+{belowCostLines.length - 3} more line(s)</p>}
+                {!canSellBelowCost && !approvalId && (
+                  <p className="mt-1 font-medium">
+                    This sale is blocked. Send the session to admin for approval.
+                  </p>
+                )}
+              </div>
+            )}
             <div className="flex items-center justify-between gap-2 text-slate-500">
               <span>{tr.common.discount}</span>
-              {canDiscount ? (
+              {canDiscount || approvalId ? (
                 <div className="flex items-center gap-1">
                   <input
                     type="number"
@@ -1987,6 +2306,15 @@ export function PosClient({
 
           {/* Actions */}
           <div className="grid grid-cols-2 gap-2 border-t border-slate-200 p-3 pb-safe lg:pb-3">
+            <Button
+              variant="secondary"
+              className="col-span-2"
+              data-testid="send-to-admin"
+              onClick={openRequestModal}
+              disabled={cart.length === 0 || submitting}
+            >
+              Send session to admin (discount approval)
+            </Button>
             <Button variant="secondary" onClick={holdSale} disabled={cart.length === 0 || submitting} title="F7">
               {tr.pos.holdSale} (F7)
             </Button>
@@ -2338,7 +2666,17 @@ export function PosClient({
                 onChange={(e) => setDirectForm({ ...directForm, quantity: e.target.value })}
               />
             </FormField>
-            <FormField label="Selling price" required>
+            <FormField
+              label="Selling price"
+              required
+              error={
+                Number(directForm.cost) > 0 &&
+                Number(directForm.price) > 0 &&
+                Number(directForm.price) < Number(directForm.cost)
+                  ? "Warning: selling price is below cost"
+                  : undefined
+              }
+            >
               <Input
                 type="number"
                 min="0"
@@ -2346,6 +2684,13 @@ export function PosClient({
                 value={directForm.price}
                 onChange={(e) => setDirectForm({ ...directForm, price: e.target.value })}
                 placeholder="0.00"
+                className={
+                  Number(directForm.cost) > 0 &&
+                  Number(directForm.price) > 0 &&
+                  Number(directForm.price) < Number(directForm.cost)
+                    ? "border-red-500 text-red-600"
+                    : undefined
+                }
               />
             </FormField>
           </div>
@@ -2586,6 +2931,80 @@ export function PosClient({
             ))}
           </ul>
         )}
+      </Modal>
+
+      {/* Send session to admin for straight-discount approval */}
+      <Modal
+        open={requestModalOpen}
+        onClose={() => setRequestModalOpen(false)}
+        title="Send session to admin"
+        description="Admin or manager reviews the cart and approves the discount. The session returns to this POS automatically."
+        size="sm"
+        closeOnOverlayClick={!requestBusy}
+        footer={[
+          <Button key="cancel" variant="secondary" onClick={() => setRequestModalOpen(false)} disabled={requestBusy}>
+            Cancel
+          </Button>,
+          <Button key="send" loading={requestBusy} onClick={() => void sendToAdmin()} data-testid="confirm-send-to-admin">
+            Send to admin
+          </Button>,
+        ]}
+      >
+        <div className="space-y-3">
+          <div className="rounded-xl bg-slate-50 p-3 text-sm">
+            <div className="flex justify-between text-slate-600">
+              <span>Items</span>
+              <span className="font-medium text-slate-900">{cart.reduce((s, i) => s + i.quantity, 0)}</span>
+            </div>
+            <div className="flex justify-between text-slate-600">
+              <span>Subtotal</span>
+              <span className="font-medium text-slate-900">{money(totals.subtotal)}</span>
+            </div>
+            {customer && (
+              <div className="flex justify-between text-slate-600">
+                <span>Customer</span>
+                <span className="font-medium text-slate-900">{customer.name}</span>
+              </div>
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <FormField label="Discount wanted" required>
+              <Input
+                type="number"
+                min="0"
+                step="0.01"
+                value={requestDiscount}
+                onChange={(e) => setRequestDiscount(e.target.value)}
+                placeholder="0"
+                data-testid="request-discount-value"
+                autoFocus
+              />
+            </FormField>
+            <FormField label="Type">
+              <Select
+                value={requestDiscountType}
+                onChange={(v) => setRequestDiscountType(v as "amount" | "percent")}
+                options={[
+                  { value: "amount", label: currencySymbol() },
+                  { value: "percent", label: "%" },
+                ]}
+              />
+            </FormField>
+          </div>
+          <FormField label="Reason" hint="Why the customer should get this discount">
+            <Textarea
+              rows={2}
+              value={requestReason}
+              onChange={(e) => setRequestReason(e.target.value)}
+              placeholder="e.g. Loyal customer, bulk order"
+            />
+          </FormField>
+          {belowCostLines.length > 0 && (
+            <p className="rounded-lg bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+              Warning: this cart is below cost. Admin will see the loss before approving.
+            </p>
+          )}
+        </div>
       </Modal>
 
       {/* Last sale receipt prompt */}

@@ -247,6 +247,9 @@ export async function createExchange(input: CreateExchangeInput): Promise<Exchan
           pricingMode: replacement.pricingMode,
           wholesaleAuthorized: input.wholesaleAuthorized,
           allowExpired: input.allowExpired,
+          // An exchange replacement mirrors the original transaction, so the
+          // price floor is not re-applied to it.
+          allowBelowCost: true,
           status: "held",
         };
 

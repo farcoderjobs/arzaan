@@ -15,6 +15,7 @@ export default async function PosPage() {
       canWholesale={user.permissions.includes("sales.wholesale")}
       canRefund={user.permissions.includes("sales.refund")}
       canOverrideExpired={user.permissions.includes("sales.override_expired")}
+      canSellBelowCost={user.permissions.includes("sales.sell_below_cost")}
       bonusRedemptionEnabled={settings.bonusRedemptionEnabled}
       bonusMaxRedeemPercent={settings.bonusMaxRedeemPercent}
       bonusMinRedeemBalance={settings.bonusMinRedeemBalance}

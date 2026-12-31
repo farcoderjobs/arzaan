@@ -271,9 +271,68 @@ export type ISaleDocument = Document & {
   originalSaleId: mongoose.Types.ObjectId | null;
   /** Return document that authorised this exchange sale (null otherwise). */
   exchangeReturnId: mongoose.Types.ObjectId | null;
+  /** Discount approval request that authorised a cashier discount (null otherwise). */
+  discountApprovalId: mongoose.Types.ObjectId | null;
   heldAt: Date | null;
   heldBy: mongoose.Types.ObjectId | null;
   note: string;
+  createdAt: Date;
+  updatedAt: Date;
+};
+
+/** A cart line as frozen when a POS cashier asks an admin to approve a discount. */
+export type IDiscountApprovalItem = {
+  productId: string | null;
+  itemType: "inventory" | "direct";
+  name: string;
+  sku: string;
+  quantity: number;
+  unitPrice: number;
+  retailPrice: number;
+  wholesalePrice: number;
+  costPrice: number;
+  taxRate: number;
+  pricingMode: "retail" | "wholesale";
+  unitDiscount: number;
+  unitDiscountType: "amount" | "percent";
+  barcode: string;
+  flavour: string;
+  offerPercent: number;
+  offerName: string;
+};
+
+export type DiscountApprovalStatus = "pending" | "approved" | "rejected" | "used" | "expired";
+
+/**
+ * POS → admin discount request. The cashier sends the whole cart; the admin
+ * approves (or rejects) the straight discount. The approved request travels
+ * back to the POS and is consumed once by the sale that references it.
+ */
+export type IDiscountApprovalDocument = Document & {
+  branchId: mongoose.Types.ObjectId | null;
+  cashierId: mongoose.Types.ObjectId;
+  cashierName: string;
+  customerId: string | null;
+  customerName: string | null;
+  items: IDiscountApprovalItem[];
+  pricingMode: "retail" | "wholesale";
+  subtotal: number;
+  requestedDiscount: number;
+  requestedDiscountType: "amount" | "percent";
+  /** Discount amount the admin approved (may differ from the request). */
+  approvedDiscount: number | null;
+  approvedDiscountType: "amount" | "percent" | null;
+  reason: string;
+  note: string;
+  status: DiscountApprovalStatus;
+  belowCost: boolean;
+  decidedBy: mongoose.Types.ObjectId | null;
+  decidedByName: string;
+  decidedAt: Date | null;
+  decisionNote: string;
+  expiresAt: Date | null;
+  usedSaleId: mongoose.Types.ObjectId | null;
+  usedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 };
@@ -1301,6 +1360,7 @@ export const SaleSchema = new Schema<ISaleDocument>(
     originalSaleId: { type: Schema.Types.ObjectId, ref: "Sale", default: null },
     exchangeReturnId: { type: Schema.Types.ObjectId, ref: "SaleReturn", default: null },
     registerId: { type: Schema.Types.ObjectId, ref: "CashRegister", default: null },
+    discountApprovalId: { type: Schema.Types.ObjectId, ref: "DiscountApprovalRequest", default: null },
     heldAt: { type: Date, default: null },
     heldBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
     note: { type: String, default: "" },
@@ -1323,6 +1383,65 @@ SaleSchema.index(
 SaleSchema.index({ "items.productId": 1 });
 // Barcode-wise sales reporting / refunds by scanned code.
 SaleSchema.index({ "items.barcode": 1 });
+
+const DiscountApprovalItemSchema = new Schema(
+  {
+    productId: { type: String, default: null },
+    itemType: { type: String, enum: ["inventory", "direct"], default: "inventory" },
+    name: { type: String, required: true },
+    sku: { type: String, default: "" },
+    quantity: { type: Number, required: true, min: 0 },
+    unitPrice: { type: Number, default: 0, min: 0 },
+    retailPrice: { type: Number, default: 0, min: 0 },
+    wholesalePrice: { type: Number, default: 0, min: 0 },
+    costPrice: { type: Number, default: 0, min: 0 },
+    taxRate: { type: Number, default: 0, min: 0 },
+    pricingMode: { type: String, enum: ["retail", "wholesale"], default: "retail" },
+    unitDiscount: { type: Number, default: 0, min: 0 },
+    unitDiscountType: { type: String, enum: ["amount", "percent"], default: "amount" },
+    barcode: { type: String, default: "" },
+    flavour: { type: String, default: "" },
+    offerPercent: { type: Number, default: 0, min: 0 },
+    offerName: { type: String, default: "" },
+  },
+  { _id: false }
+);
+
+export const DiscountApprovalRequestSchema = new Schema<IDiscountApprovalDocument>(
+  {
+    branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null },
+    cashierId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    cashierName: { type: String, default: "" },
+    customerId: { type: String, default: null },
+    customerName: { type: String, default: null },
+    items: { type: [DiscountApprovalItemSchema], default: [] },
+    pricingMode: { type: String, enum: ["retail", "wholesale"], default: "retail" },
+    subtotal: { type: Number, default: 0, min: 0 },
+    requestedDiscount: { type: Number, default: 0, min: 0 },
+    requestedDiscountType: { type: String, enum: ["amount", "percent"], default: "amount" },
+    approvedDiscount: { type: Number, default: null },
+    approvedDiscountType: { type: String, enum: ["amount", "percent", null], default: null },
+    reason: { type: String, default: "", trim: true, maxlength: 300 },
+    note: { type: String, default: "", trim: true, maxlength: 500 },
+    status: {
+      type: String,
+      enum: ["pending", "approved", "rejected", "used", "expired"],
+      default: "pending",
+    },
+    belowCost: { type: Boolean, default: false },
+    decidedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+    decidedByName: { type: String, default: "" },
+    decidedAt: { type: Date, default: null },
+    decisionNote: { type: String, default: "", trim: true, maxlength: 500 },
+    expiresAt: { type: Date, default: null },
+    usedSaleId: { type: Schema.Types.ObjectId, ref: "Sale", default: null },
+    usedAt: { type: Date, default: null },
+  },
+  { timestamps: true }
+);
+DiscountApprovalRequestSchema.index({ status: 1, createdAt: -1 });
+DiscountApprovalRequestSchema.index({ cashierId: 1, createdAt: -1 });
+DiscountApprovalRequestSchema.index({ branchId: 1, status: 1 });
 
 export const PurchaseSchema = new Schema<IPurchaseDocument>(
   {
@@ -2390,6 +2509,7 @@ const REPLICATED_SCHEMAS: Schema[] = [
   EmployeePurchaseDeductionSchema,
   EmployeePurchaseLedgerSchema,
   StockTransferSchema,
+  DiscountApprovalRequestSchema,
 ];
 
 for (const replicatedSchema of REPLICATED_SCHEMAS) {
@@ -2456,6 +2576,10 @@ export const EmployeePurchaseLedger = getModel<IEmployeePurchaseLedgerDocument>(
   EmployeePurchaseLedgerSchema
 );
 export const StockTransfer = getModel<IStockTransferDocument>("StockTransfer", StockTransferSchema);
+export const DiscountApprovalRequest = getModel<IDiscountApprovalDocument>(
+  "DiscountApprovalRequest",
+  DiscountApprovalRequestSchema
+);
 
 /* ------------------- offline-first sync collections ------------------- */
 export const SyncOutbox = getModel<ISyncOutboxDocument>("SyncOutbox", SyncOutboxSchema);

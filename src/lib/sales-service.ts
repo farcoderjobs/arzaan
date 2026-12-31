@@ -29,6 +29,7 @@ import {
 import { allocateQuantity, sellableQuantity, expiredQuantity } from "@/lib/expiry";
 import { getProductBatches } from "@/lib/inventory-batches";
 import { resolveOfferDiscountsForProducts } from "@/lib/discounts";
+import { checkLinesBelowCost } from "@/lib/price-floor";
 import { normalizeBarcode } from "@/lib/barcode";
 import { resolveScannedBarcode } from "@/lib/product-barcodes";
 import { appendLedgerEntry } from "@/lib/customer-ledger";
@@ -113,6 +114,14 @@ export type CompleteSaleInput = {
    * Every use is recorded in the audit log by the caller.
    */
   allowExpired?: boolean;
+  /**
+   * Set by the API only when the caller holds `sales.sell_below_cost` or holds
+   * an approved discount request. Without it a completed sale below cost is
+   * refused.
+   */
+  allowBelowCost?: boolean;
+  /** Approved POS discount request consumed by this sale (null otherwise). */
+  discountApprovalId?: string | null;
   /** Client-generated idempotency key (offline sync) — stored on the sale. */
   clientTransactionId?: string | null;
   /** Device that captured the sale offline — stored for traceability. */
@@ -598,6 +607,35 @@ export async function prepareSale(
     total,
   };
 
+  // Price floor: a completed sale may never go below the purchase/cost rate
+  // unless the caller holds `sales.sell_below_cost` or an admin approved the
+  // discount request that this sale carries.
+  if (status === "completed" && !input.allowBelowCost) {
+    const priceCheck = checkLinesBelowCost(
+      saleItems.map((item) => ({
+        quantity: item.quantity,
+        unitPrice: item.sellingPrice,
+        costPrice: item.costPrice,
+        // Line-level discounts are already included in item.discount; the
+        // sale-level discount is applied pro-rata inside the helper.
+        unitDiscount: item.discount,
+        unitDiscountType: "amount" as const,
+        offerPercent: 0,
+      })),
+      saleDiscountAmount,
+      "amount"
+    );
+    if (priceCheck.belowCost) {
+      const names = saleItems
+        .filter((_, i) => priceCheck.lines[i]?.belowCost)
+        .map((item) => item.name);
+      throw new SaleValidationError(
+        "BELOW_COST",
+        `Selling below cost is not allowed: ${names.slice(0, 3).join(", ")}${names.length > 3 ? ` and ${names.length - 3} more` : ""}. Ask an admin to approve the discount.`
+      );
+    }
+  }
+
   // Selling location check: a warehouse holds stock but is never a register.
   if (input.branchId) {
     const branch = await Branch.findById(input.branchId).select("type status").session(session).lean();
@@ -903,6 +941,7 @@ export async function persistPreparedSale(
         deviceId: input.deviceId ?? null,
         branchId: input.branchId,
         registerId: prepared.registerId,
+        discountApprovalId: input.discountApprovalId ?? null,
         customerId: input.customerId,
         cashierId: input.cashierId,
         employeeId,

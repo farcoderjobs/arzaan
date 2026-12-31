@@ -79,6 +79,7 @@ const ps: Dictionary = {
     customers: "پیرودونکي",
     suppliers: "رسوونکي",
     sales: "پلورنه",
+    discountApprovals: "د تخفیف تصویب",
     returns: "بیرته راګرځیدنې",
     cashRegister: "صندوق",
     reports: "راپورونه",
@@ -94,6 +95,7 @@ const ps: Dictionary = {
     roles: "رولونه",
     auditLogs: "د کړنو سند",
     syncCenter: "د همگارۍ مرکز",
+    backup: "بیک اپ",
     settings: "امستنې",
   },
 

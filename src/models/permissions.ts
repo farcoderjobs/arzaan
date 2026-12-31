@@ -38,6 +38,8 @@ export const ALL_PERMISSIONS = [
   { name: "sales.cancel", description: "Cancel sales", category: "Sales" },
   { name: "sales.refund", description: "Process refunds", category: "Sales" },
   { name: "sales.discount", description: "Apply discounts to sales", category: "Sales" },
+  { name: "sales.approve_discount", description: "Review and approve POS discount requests", category: "Sales" },
+  { name: "sales.sell_below_cost", description: "Sell products below cost price", category: "Sales" },
   { name: "sales.wholesale", description: "Apply wholesale price tiers at POS", category: "Sales" },
   { name: "sales.override_expired", description: "Sell expired stock with a logged override", category: "Sales" },
 
@@ -201,6 +203,8 @@ export const ROLE_PERMISSIONS: Record<string, string[]> = {
     "sales.cancel",
     "sales.refund",
     "sales.discount",
+    "sales.approve_discount",
+    "sales.sell_below_cost",
     "sales.wholesale",
     "sales.override_expired",
 

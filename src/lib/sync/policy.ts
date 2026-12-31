@@ -297,6 +297,15 @@ export const COLLECTION_POLICY: Record<string, CollectionPolicy> = {
     appendOnly: false,
     stripFields: [],
   },
+  discountapprovalrequests: {
+    entityType: "DiscountApprovalRequest",
+    // A cashier creates requests (sales.create); a manager decides them
+    // (sales.approve_discount). Either is allowed to replicate one.
+    permissions: ["sales.create", "sales.approve_discount"],
+    centerAuthoritative: false,
+    appendOnly: false,
+    stripFields: [],
+  },
   auditlogs: {
     entityType: "AuditLog",
     // Audit rows are written by the server itself, so any active user is enough

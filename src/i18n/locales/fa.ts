@@ -79,6 +79,7 @@ const fa: Dictionary = {
     customers: "مشتریان",
     suppliers: "عرضه‌کنندگان",
     sales: "فروشات",
+    discountApprovals: "تأیید تخفیف‌ها",
     returns: "مرجوعی‌ها",
     cashRegister: "صندوق",
     reports: "گزارش‌ها",
@@ -94,6 +95,7 @@ const fa: Dictionary = {
     roles: "نقش‌ها",
     auditLogs: "سابقه فعالیت‌ها",
     syncCenter: "مرکز همگام‌سازی",
+    backup: "پشتیبان‌گیری",
     settings: "تنظیمات",
   },
 

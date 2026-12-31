@@ -87,6 +87,13 @@ export function ProductsClient({ user, canCreate, canDelete = false }: ProductsC
     addToOnline: false,
   });
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
+  // Live price-floor check: warn (and colour the field red) when a selling price
+  // is entered below the purchase/income rate.
+  const formCostPrice = Number(form.purchasePrice) || 0;
+  const formSellingPrice = Number(form.sellingPrice) || 0;
+  const formWholesalePrice = Number(form.wholesalePrice) || 0;
+  const sellingBelowCost = formCostPrice > 0 && formSellingPrice > 0 && formSellingPrice < formCostPrice;
+  const wholesaleBelowCost = formCostPrice > 0 && formWholesalePrice > 0 && formWholesalePrice < formCostPrice;
   const [barcodeBulk, setBarcodeBulk] = useState("");
   const [saving, setSaving] = useState(false);
   const [toggleTarget, setToggleTarget] = useState<ProductRow | null>(null);
@@ -1000,7 +1007,14 @@ export function ProductsClient({ user, canCreate, canDelete = false }: ProductsC
                   placeholder="0.00"
                 />
               </FormField>
-              <FormField label="Selling Price" required error={formErrors.sellingPrice}>
+              <FormField
+                label="Selling Price"
+                required
+                error={
+                  formErrors.sellingPrice ||
+                  (sellingBelowCost ? "Warning: selling price is below the purchase price" : undefined)
+                }
+              >
                 <Input
                   type="number"
                   step="0.01"
@@ -1008,9 +1022,15 @@ export function ProductsClient({ user, canCreate, canDelete = false }: ProductsC
                   value={form.sellingPrice}
                   onChange={(e) => setForm({ ...form, sellingPrice: e.target.value })}
                   placeholder="0.00"
+                  className={sellingBelowCost ? "border-red-500 text-red-600" : undefined}
                 />
               </FormField>
-              <FormField label="Wholesale Price">
+              <FormField
+                label="Wholesale Price"
+                error={
+                  wholesaleBelowCost ? "Warning: wholesale price is below the purchase price" : undefined
+                }
+              >
                 <Input
                   type="number"
                   step="0.01"
@@ -1018,6 +1038,7 @@ export function ProductsClient({ user, canCreate, canDelete = false }: ProductsC
                   value={form.wholesalePrice}
                   onChange={(e) => setForm({ ...form, wholesalePrice: e.target.value })}
                   placeholder="0.00"
+                  className={wholesaleBelowCost ? "border-red-500 text-red-600" : undefined}
                 />
               </FormField>
             </div>

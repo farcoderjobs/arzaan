@@ -30,6 +30,7 @@ export const SYNC_COLLECTION_PRIORITY: Record<string, number> = {
   cashregisters: 50,
   stocktransfers: 55,
   inventorymovements: 60,
+  discountapprovalrequests: 68,
   sales: 70,
   attendancerecords: 75,
   payrollperiods: 76,
@@ -73,6 +74,8 @@ export const SYNC_PULL_COLLECTIONS: string[] = [
   "discountoffers",
   "customers",
   "suppliers",
+  // Decisions on discount requests made at the center travel back to the shop.
+  "discountapprovalrequests",
 ];
 
 export function collectionPriority(collection: string): number {

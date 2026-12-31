@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import Link from "next/link";
 import { SessionUser } from "@/lib/session";
 import { logoutAction } from "@/app/actions/auth";
 import { Menu, Bell, LogOut } from "@/components/ui/icons";
@@ -16,8 +17,32 @@ interface HeaderProps {
 
 export function Header({ user }: HeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [pendingApprovals, setPendingApprovals] = useState(0);
   const t = useT();
   const today = new Date();
+  const canApproveDiscounts = user.permissions.includes("sales.approve_discount");
+
+  // Poll pending POS discount requests for the admin notification badge.
+  useEffect(() => {
+    if (!canApproveDiscounts) return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const res = await fetch("/api/pos/discount-requests?scope=pending", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!cancelled) setPendingApprovals(Number(data.pendingCount) || 0);
+      } catch {
+        // Keep the last count when the server is busy.
+      }
+    };
+    void load();
+    const timer = setInterval(load, 8000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [canApproveDiscounts]);
 
   return (
     <header className="sticky top-0 z-30 flex h-16 shrink-0 items-center justify-between gap-2 border-b border-slate-200/80 bg-white/85 px-3 backdrop-blur-xl sm:gap-3 sm:px-4 lg:px-6">
@@ -42,14 +67,31 @@ export function Header({ user }: HeaderProps) {
         <ConnectionIndicator />
         <LanguageSwitcher />
 
-        <button
-          type="button"
-          className="relative flex h-10 w-10 items-center justify-center rounded-xl text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
-          aria-label="Notifications"
-        >
-          <Bell className="h-5 w-5" />
-          <span className="absolute end-2.5 top-2.5 h-2 w-2 rounded-full bg-blue-600 ring-2 ring-white" />
-        </button>
+        {canApproveDiscounts ? (
+          <Link
+            href="/discount-approvals"
+            className="relative flex h-10 w-10 items-center justify-center rounded-xl text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
+            aria-label={pendingApprovals > 0 ? `${pendingApprovals} pending discount approvals` : "Discount approvals"}
+            title="Discount approvals"
+            data-testid="discount-approval-bell"
+          >
+            <Bell className="h-5 w-5" />
+            {pendingApprovals > 0 && (
+              <span className="absolute end-1.5 top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-red-600 px-1 text-[10px] font-bold text-white ring-2 ring-white">
+                {pendingApprovals > 99 ? "99+" : pendingApprovals}
+              </span>
+            )}
+          </Link>
+        ) : (
+          <button
+            type="button"
+            className="relative flex h-10 w-10 items-center justify-center rounded-xl text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
+            aria-label="Notifications"
+            title="No notifications"
+          >
+            <Bell className="h-5 w-5" />
+          </button>
+        )}
 
         <div className="relative">
           <button

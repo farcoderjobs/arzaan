@@ -77,6 +77,7 @@ const en = {
     customers: "Customers",
     suppliers: "Suppliers",
     sales: "Sales",
+    discountApprovals: "Discount Approvals",
     returns: "Returns",
     cashRegister: "Cash Register",
     reports: "Reports",
@@ -92,6 +93,7 @@ const en = {
     roles: "Roles",
     auditLogs: "Audit Logs",
     syncCenter: "Sync Center",
+    backup: "Backup",
     settings: "Settings",
   },
 

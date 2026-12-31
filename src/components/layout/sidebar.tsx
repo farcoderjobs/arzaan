@@ -10,7 +10,7 @@ import type { Dictionary } from "@/i18n/dictionaries";
 import { cn } from "@/utils/classname";
 import { X } from "@/components/ui/icons";
 
-type PermissionableKey = PermissionKey | "pos" | "finance" | "reports" | "store";
+type PermissionableKey = PermissionKey | "pos" | "finance" | "reports" | "store" | "discountApprovals";
 
 interface NavItem {
   labelKey: keyof Dictionary["nav"];
@@ -42,6 +42,7 @@ const NAV_SECTIONS: Array<{ labelKey: keyof Dictionary["nav"]; items: NavItem[] 
       { labelKey: "customers", href: "/customers", icon: "👥", permission: "customers" },
       { labelKey: "suppliers", href: "/suppliers", icon: "🏭", permission: "suppliers" },
       { labelKey: "sales", href: "/sales", icon: "🧾", permission: "sales" },
+      { labelKey: "discountApprovals", href: "/discount-approvals", icon: "✅", permission: "discountApprovals" },
       { labelKey: "returns", href: "/returns", icon: "↩️", permission: "sales" },
     ],
   },
@@ -70,6 +71,7 @@ const NAV_SECTIONS: Array<{ labelKey: keyof Dictionary["nav"]; items: NavItem[] 
       { labelKey: "roles", href: "/roles", icon: "🛡️", permission: "roles" },
       { labelKey: "auditLogs", href: "/audit-logs", icon: "📜", permission: "auditLogs" },
       { labelKey: "syncCenter", href: "/sync", icon: "🔄", permission: "sales" },
+      { labelKey: "backup", href: "/backup", icon: "💾", permission: "settings" },
       { labelKey: "settings", href: "/settings", icon: "⚙", permission: "settings" },
     ],
   },
@@ -90,6 +92,9 @@ function hasAnyPermission(user: SessionUser, permission: PermissionableKey | Per
     }
     if (p === "store") {
       return user.permissions.some((perm) => perm.startsWith("store."));
+    }
+    if (p === "discountApprovals") {
+      return user.permissions.includes(PERMISSIONS.sales.approveDiscount);
     }
     const values = PERMISSIONS[p];
     if (!values) return false;

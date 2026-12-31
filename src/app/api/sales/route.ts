@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { connectDB } from "@/lib/mongodb";
-import { Sale, Customer } from "@/models";
+import { Sale, Customer, DiscountApprovalRequest } from "@/models";
 import { requireSessionUser } from "@/lib/session";
 import { hasPermission } from "@/lib/authorization";
 import { PERMISSIONS } from "@/lib/permissions";
@@ -76,6 +76,8 @@ const checkoutSchema = z.object({
     .default([]),
   note: z.string().max(500).default(""),
   status: z.enum(["completed", "held"]).default("completed"),
+  /** Approved POS discount request that authorises this sale's discount. */
+  discountApprovalId: z.string().optional(),
 }).refine((data) => data.items.length + data.directItems.length > 0, {
   message: "At least one item is required",
   path: ["items"],
@@ -101,20 +103,8 @@ export async function POST(req: NextRequest) {
 
     const data = parsed.data;
 
-    // Discounts require an explicit permission. Cashiers without it cannot
-    // discount a line or the whole sale, even by calling the API directly.
-    if (!(await hasPermission(user, PERMISSIONS.sales.discount))) {
-      const hasLineDiscount = data.items.some((i) => i.unitDiscount > 0);
-      if (data.discount > 0 || hasLineDiscount) {
-        return NextResponse.json(
-          forbidden("You do not have permission to apply discounts"),
-          { status: 403 }
-        );
-      }
-    }
-
-    // Idempotent replay: the offline-first client retries with the same
-    // clientTransactionId — return the sale that already exists.
+    // Idempotent replay runs first: a retried request whose discount approval
+    // was already consumed must still return the sale that exists.
     if (data.clientTransactionId) {
       const existing = await Sale.findOne({ clientTransactionId: data.clientTransactionId }).lean();
       if (existing) {
@@ -137,6 +127,79 @@ export async function POST(req: NextRequest) {
             message: "Sale already processed",
           },
           { status: 200 }
+        );
+      }
+    }
+
+    // Discounts require an explicit permission, or an admin-approved discount
+    // request sent from the POS. The approval is validated here — never trusted
+    // from the browser.
+    const canDiscount = await hasPermission(user, PERMISSIONS.sales.discount);
+    type ApprovalForSale = {
+      _id: mongoose.Types.ObjectId;
+      branchId: mongoose.Types.ObjectId | null;
+      cashierId: mongoose.Types.ObjectId;
+      status: string;
+      items: Array<{ productId: string | null; itemType: string; quantity: number; barcode?: string }>;
+      approvedDiscount: number | null;
+      approvedDiscountType: "amount" | "percent" | null;
+      requestedDiscount: number;
+      requestedDiscountType: "amount" | "percent";
+      expiresAt: Date | null;
+    };
+    let discountApproval: ApprovalForSale | null = null;
+    if (data.discountApprovalId) {
+      if (!mongoose.Types.ObjectId.isValid(data.discountApprovalId)) {
+        return NextResponse.json(badRequest("Invalid discount approval"), { status: 400 });
+      }
+      const approval = await DiscountApprovalRequest.findById(data.discountApprovalId).lean();
+      if (!approval) {
+        return NextResponse.json(badRequest("Discount approval not found"), { status: 400 });
+      }
+      if (approval.status !== "approved") {
+        return NextResponse.json(badRequest("This discount request is not approved"), { status: 400 });
+      }
+      if (String(approval.cashierId) !== user.id) {
+        return NextResponse.json(forbidden("This discount approval belongs to another cashier"), { status: 403 });
+      }
+      if ((approval.branchId ? String(approval.branchId) : null) !== (user.branchId ?? null)) {
+        return NextResponse.json(forbidden("This discount approval belongs to another shop"), { status: 403 });
+      }
+      if (approval.expiresAt && new Date(approval.expiresAt).getTime() < Date.now()) {
+        return NextResponse.json(badRequest("This discount approval has expired. Send the cart to admin again."), { status: 400 });
+      }
+      const approvedType = approval.approvedDiscountType ?? approval.requestedDiscountType;
+      const approvedValue = approval.approvedDiscount ?? approval.requestedDiscount;
+      if (data.discountType !== approvedType) {
+        return NextResponse.json(badRequest("Discount type differs from the approved discount"), { status: 400 });
+      }
+      if (data.discount > approvedValue + 0.001) {
+        return NextResponse.json(
+          badRequest(`Discount exceeds the approved discount (${approvedType === "percent" ? `${approvedValue}%` : approvedValue})`),
+          { status: 400 }
+        );
+      }
+      // The cart must still be the cart the admin reviewed.
+      const signature = (rows: Array<{ productId?: string | null; quantity: number; barcode?: string }>) =>
+        rows
+          .map((i) => `${i.productId ?? ""}|${i.quantity}|${(i.barcode ?? "").toUpperCase()}`)
+          .sort()
+          .join(";");
+      const approvedItems = approval.items.filter((i) => i.itemType !== "direct");
+      if (signature(approvedItems) !== signature(data.items)) {
+        return NextResponse.json(
+          badRequest("The cart changed after the discount was approved. Send it to admin again."),
+          { status: 400 }
+        );
+      }
+      discountApproval = approval as unknown as ApprovalForSale;
+    }
+    if (!canDiscount && !discountApproval) {
+      const hasLineDiscount = data.items.some((i) => i.unitDiscount > 0);
+      if (data.discount > 0 || hasLineDiscount) {
+        return NextResponse.json(
+          forbidden("You do not have permission to apply discounts. Send the session to admin for approval."),
+          { status: 403 }
         );
       }
     }
@@ -263,7 +326,32 @@ export async function POST(req: NextRequest) {
       status: data.status,
       clientTransactionId: data.clientTransactionId ?? null,
       allowExpired,
+      // A below-cost sale is allowed with the explicit permission or when an
+      // admin approved the discount request this sale carries.
+      allowBelowCost: (await hasPermission(user, PERMISSIONS.sales.sellBelowCost)) || Boolean(discountApproval),
+      discountApprovalId: discountApproval ? data.discountApprovalId ?? null : null,
     });
+
+    if (discountApproval && data.status === "completed") {
+      await DiscountApprovalRequest.updateOne(
+        { _id: discountApproval._id, status: "approved" },
+        { $set: { status: "used", usedSaleId: result.id, usedAt: new Date() } }
+      );
+      await recordAuditLog({
+        user,
+        action: "discount_request.used",
+        entityType: "Sale",
+        entityId: result.id,
+        newValue: {
+          approvalId: String(discountApproval._id),
+          invoiceNumber: result.invoiceNumber,
+          discount: data.discount,
+          discountType: data.discountType,
+        },
+        note: `Sale ${result.invoiceNumber} completed with approved discount request`,
+        ...meta,
+      });
+    }
 
     await recordAuditLog({
       user,
