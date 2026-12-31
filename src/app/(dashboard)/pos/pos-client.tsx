@@ -1953,7 +1953,7 @@ export function PosClient({
             "z-40 flex flex-col border border-slate-200 bg-white shadow-2xl transition-transform duration-300 ease-out",
             mobileCartOpen ? "translate-y-0" : "pointer-events-none translate-y-full",
             "fixed inset-x-0 bottom-0 max-h-[90dvh] rounded-t-2xl",
-            "lg:pointer-events-auto lg:static lg:max-h-none lg:w-[380px] lg:shrink-0 lg:translate-y-0 lg:rounded-2xl lg:shadow-sm"
+            "lg:pointer-events-auto lg:sticky lg:top-20 lg:max-h-[calc(100dvh-6rem)] lg:w-[380px] lg:shrink-0 lg:self-start lg:translate-y-0 lg:rounded-2xl lg:shadow-sm"
           )}
         >
           <div className="mx-auto mt-2 h-1.5 w-12 shrink-0 rounded-full bg-slate-200 lg:hidden" />

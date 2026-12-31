@@ -92,7 +92,8 @@ Panels: Top products, Low-stock alerts, Recent sales.
 Range picker + **Refresh** button re-query the server.
 
 ### 4.2 POS (`/pos`) — the cashier screen
-Optimized for speed and barcode scanners.
+Optimized for speed and barcode scanners. The cart panel layout and scrolling
+behavior are described in English and Dari in `docs/POS-CART.md`.
 
 | Key | Action |
 |---|---|
